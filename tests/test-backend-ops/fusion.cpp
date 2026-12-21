@@ -2735,6 +2735,52 @@ struct test_ffn_residual_fusion : public test_case {
     }
 };
 
+// GGML_OP_GET_ROWS + GGML_OP_RESHAPE + GGML_OP_LIGHTNING_INDEXER
+struct test_gather_indexer : public test_case {
+    const ggml_type type;
+    const int64_t kv;
+    const int64_t nb;
+    static constexpr int64_t hsk = 128;
+    static constexpr int64_t nh  = 4;
+
+    test_gather_indexer(ggml_type type, int64_t kv, int64_t nb = 1) : type(type), kv(kv), nb(nb) {}
+
+    std::string op_desc(ggml_tensor *) override { return "GET_ROWS_LIGHTNING_INDEXER"; }
+    std::string vars() override { return VARS_TO_STR3(type, kv, nb); }
+    double max_nmse_err() override { return 1e-6; }
+    uint64_t op_flops(ggml_tensor *) override { return ((2*hsk + 2)*nh + 1)*kv*nb; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb);
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, 2*hsk, 4*kv);
+        ggml_tensor * keys = ggml_view_2d(ctx, cache, hsk, 4*kv, cache->nb[1], ggml_row_size(type, hsk));
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_set_name(m, "mask");
+        ggml_set_name(rows, "rows");
+        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, keys, rows), hsk, 1, kv);
+        return ggml_lightning_indexer(ctx, q, k, w, m);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> rows(kv);
+                for (int64_t i = 0; i < kv; ++i) {
+                    rows[i] = i % 17 == 0 ? 0 : (int32_t) (4*i + 3);
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "mask") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (!t->view_src) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // qwen4exp QSA indexer top-k fusion: expand per-block scores to cells, add the f16 mask, top-k.
 struct test_topk_qsa : public test_case {
     const int64_t n_blocks;
@@ -4643,6 +4689,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
     }
 
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        test_cases.emplace_back(new test_gather_indexer(type, 257));
+        test_cases.emplace_back(new test_gather_indexer(type, 257, 3));
+        test_cases.emplace_back(new test_gather_indexer(type, 257, 7));
+        test_cases.emplace_back(new test_gather_indexer(type, 1031, 32));
+    }
+
     // qwen4exp QSA indexer top-k fusion (get_rows + f16 mask + top_k)
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  1, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
@@ -4988,6 +5041,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int kv : { 8192, 16384, 65536, 262144 }) {
+        test_cases.emplace_back(new test_gather_indexer(GGML_TYPE_Q4_0, kv));
+        test_cases.emplace_back(new test_gather_indexer(GGML_TYPE_Q4_0, kv, 32));
+    }
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {

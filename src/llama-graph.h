@@ -1391,7 +1391,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+         ggml_backend_t   attn_backend = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

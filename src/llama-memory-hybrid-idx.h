@@ -84,6 +84,7 @@ public:
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+    bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -119,6 +120,13 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    friend class llama_memory_hybrid_idx_context;
+    struct qsa_hot;
+    std::map<int32_t, std::unique_ptr<qsa_hot>> hot;
+    llama_memory_bufs hot_bufs;
+    std::vector<char> hot_staging;
+    size_t hot_staging_size() const;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -203,6 +211,9 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    ggml_backend_t prepare_qsa(const llm_graph_context & g, int32_t il, ggml_tensor * k_write, ggml_tensor * v_write,
+            ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

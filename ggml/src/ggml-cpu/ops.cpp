@@ -12945,9 +12945,87 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+bool ggml_cpu_try_gather_indexer_batch(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const ggml_tensor * gather) {
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+    constexpr int n_embd = 128;
+    if (q->ne[0] != n_embd || q->ne[1] != 4 || q->ne[2] < 4 || !ggml_is_contiguous(q) ||
+            w->nb[0] != sizeof(float) || m->nb[0] != sizeof(ggml_fp16_t)) {
+        return false;
+    }
+
+    const ggml_tensor * keys = gather->src[0];
+    const int32_t * rows = (const int32_t *) gather->src[1]->data;
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(keys->type)->to_float;
+    if (!k_to_float && keys->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int n_tokens = q->ne[2];
+    const int n_kv = dst->ne[0];
+    const int dr = (n_kv + params->nth - 1)/params->nth;
+    const int ir0 = dr*params->ith;
+    const int ir1 = MIN(ir0 + dr, n_kv);
+    float k_row_f32[n_embd];
+
+    // Transpose each key tile once. Six queries give 24 rows for the AVX2 microkernel.
+    constexpr int tile = 16;
+    constexpr int batch = 6;
+    alignas(64) float buf[n_embd*tile];
+    for (int base = ir0; base < ir1; base += tile) {
+        const int count = MIN(tile, ir1 - base);
+        if (count < tile) {
+            memset(buf, 0, sizeof(buf));
+        }
+        for (int i = 0; i < count; ++i) {
+            const int32_t row = rows[base + i];
+            GGML_ASSERT(row >= 0 && row < keys->ne[1]);
+            const char * src = (const char *) keys->data + row*keys->nb[1];
+            if (k_to_float) {
+                k_to_float(src, k_row_f32, n_embd);
+            }
+            const float * key = k_to_float ? k_row_f32 : (const float *) src;
+            for (int d = 0; d < n_embd; ++d) {
+                buf[d*tile + i] = key[d];
+            }
+        }
+        for (int t = 0; t < n_tokens; t += batch) {
+            const int nt = MIN(batch, n_tokens - t);
+            alignas(64) float dots[batch*4*tile] = {};
+            const float * query = (const float *) ((const char *) q->data + t*q->nb[2]);
+            simd_gemm(dots, query, buf, nt*4, n_embd, tile);
+            for (int j = 0; j < nt; ++j) {
+                const float * w_row = (const float *) ((const char *) w->data + (t+j)*w->nb[1]);
+                const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + (t+j)*m->nb[1]);
+                float * dst_row = (float *) ((char *) dst->data + (t+j)*dst->nb[1]);
+                for (int i = 0; i < count; ++i) {
+                    float score = 0.0f;
+                    for (int h = 0; h < 4; ++h) {
+                        score += MAX(dots[(j*4 + h)*tile + i], 0.0f) * w_row[h];
+                    }
+                    dst_row[base + i] = score + GGML_CPU_FP16_TO_FP32(m_row[base + i]);
+                }
+            }
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(gather);
+    return false;
+#endif
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        const ggml_tensor * gather) {
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -12982,8 +13060,10 @@ void ggml_compute_forward_lightning_indexer(
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
 
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
-    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
+    const ggml_tensor * keys = gather ? gather->src[0] : k;
+    const int32_t * rows = gather ? (const int32_t *) gather->src[1]->data : nullptr;
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(keys->type)->to_float;
+    GGML_ASSERT((keys->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
 
     const int nr  = n_kv;
     const int ith = params->ith;
@@ -13005,7 +13085,14 @@ void ggml_compute_forward_lightning_indexer(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
+                char * k_row;
+                if (rows) {
+                    const int32_t row = rows[ik];
+                    GGML_ASSERT(row >= 0 && row < keys->ne[1]);
+                    k_row = (char *) keys->data + row*keys->nb[1];
+                } else {
+                    k_row = (char *) k->data + ik*nbk2 + s*nbk3;
+                }
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
                 } else {

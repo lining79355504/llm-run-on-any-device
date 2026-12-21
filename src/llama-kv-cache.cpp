@@ -213,7 +213,9 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
-        if (offload) {
+        // Keep both the QSA history and its per-token index in host memory.
+        const bool qsa_host = hparams.qsa_hot_rows && hparams.dsv4_compress_ratios[il] && !v_trans && n_stream == 1;
+        if (offload && !qsa_host) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 

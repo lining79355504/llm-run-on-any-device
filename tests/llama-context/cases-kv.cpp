@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -337,6 +338,64 @@ struct case_state_roundtrip : ctx_test {
 
         CTX_REQUIRE(blobs_equal(blob_a, blob_b), "the state changed across a save / erase / restore cycle");
 
+        return case_result::pass();
+    }
+};
+
+struct case_qsa_hot : ctx_test {
+    const char * name() const override { return "qsa_hot"; }
+
+    const char * description() const override {
+        return "restore QSA over a different history and replay a query with hot KV rows";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch, sizeof(arch));
+        const char * rows = std::getenv("LLAMA_QSA_HOT_ROWS");
+        return llama_arch_from_string(arch) == LLM_ARCH_QWEN4EXP && rows && std::strcmp(rows, "0") != 0 ?
+            "" : "requires Qwen4Exp with LLAMA_QSA_HOT_ROWS";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx = 1024;
+        opts.n_seq_max = 1;
+        opts.n_batch = 32;
+        opts.n_ubatch = 32;
+        opts.fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "could not create the QSA context");
+
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        auto prefix = [&](int seed) {
+            llama_tokens tokens(640);
+            for (llama_pos pos = 0; pos < 640; ++pos) {
+                tokens[pos] = gen_token(n_vocab, seed, pos);
+            }
+            for (llama_pos pos = 0; pos < 640; pos += 32) {
+                if (!decode_seq(ctx.get(), tokens, pos, pos + 32, 0, false)) {
+                    return false;
+                }
+            }
+            return decode_one(ctx.get(), gen_token(n_vocab, seed, 640), 640);
+        };
+        auto query = [&](std::vector<float> & out) {
+            return decode_one(ctx.get(), gen_token(n_vocab, 0, 641), 641) && get_current_logits(ctx.get(), out);
+        };
+
+        std::vector<uint8_t> state;
+        std::vector<float> expected, actual;
+        CTX_REQUIRE(prefix(0) && get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "could not save QSA state");
+        CTX_REQUIRE(query(expected), "reference query failed");
+        for (bool data : { false, true }) {
+            llama_memory_clear(llama_get_memory(ctx.get()), data);
+            CTX_REQUIRE(prefix(1) && query(actual), "could not replace the cached history");
+            CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "could not restore QSA state");
+            CTX_REQUIRE(query(actual), "replay failed");
+            CTX_REQUIRE(compare_logits(expected.data(), actual.data(), expected.size()).nmse() <= NMSE_THRESHOLD,
+                    "QSA logits changed after restoring over a different history");
+        }
         return case_result::pass();
     }
 };
@@ -863,6 +922,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
     cases.push_back(std::make_unique<case_state_roundtrip>());
+    cases.push_back(std::make_unique<case_qsa_hot>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());

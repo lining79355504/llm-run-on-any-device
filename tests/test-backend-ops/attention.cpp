@@ -1288,6 +1288,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));
+        for (int block : { 64, 128 }) {
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, block, 32768/block, 2048/block, block - 1, true, 1, 1, 257 - block, true));
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, block, 32768/block, 2048/block, block - 1, true, 13, 1, 8*(257 - block), true, 8));
+        }
         // one list per group of rows
         test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 32, 1, 5, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 8, 1, 0, false, 4));
@@ -1759,6 +1763,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 8, 4096, 1024, nb, n_slices, GGML_TYPE_Q8_0));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 8192, 1280, nb, n_slices, GGML_TYPE_Q8_0));
         }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, 1, type));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 8, 2, type, false, false, true));
     }
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));

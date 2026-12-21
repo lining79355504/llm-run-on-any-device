@@ -376,6 +376,8 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    size_t                           moe_cache_mib = 0;
+    float                            moe_cache_cpu_share = 0.0f;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -471,6 +473,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
     printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+    printf("  --moe-cache-mib <n>                              GPU cache for CPU experts in MiB (default: 0)\n");
+    printf("  --moe-cache-cpu-share <0...1>                    CPU share of cache misses (default: 0)\n");
     printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
     printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
@@ -699,6 +703,28 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i], /*allow_negative=*/true);
                 params.n_gpu_layers.insert(params.n_gpu_layers.end(), p.begin(), p.end());
+            } else if (arg == "--moe-cache-mib" || arg == "--moe-cache-cpu-share") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                const std::string value = argv[i];
+                size_t end;
+                if (arg == "--moe-cache-mib") {
+                    const int mib = std::stoi(value, &end);
+                    if (end != value.size() || mib < 0 || (size_t) mib > SIZE_MAX / (1024*1024)) {
+                        invalid_param = true;
+                        break;
+                    }
+                    params.moe_cache_mib = (size_t) mib;
+                } else {
+                    const float share = std::stof(value, &end);
+                    if (end != value.size() || !std::isfinite(share) || share < 0.0f || share > 1.0f) {
+                        invalid_param = true;
+                        break;
+                    }
+                    params.moe_cache_cpu_share = share;
+                }
             } else if (arg == "-ncmoe" || arg == "--n-cpu-moe") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1209,6 +1235,8 @@ struct cmd_params_instance {
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    size_t             moe_cache_mib;
+    float              moe_cache_cpu_share;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1286,6 +1314,8 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        cparams.moe_cache_size      = moe_cache_mib*1024*1024;
+        cparams.moe_cache_cpu_share = moe_cache_cpu_share;
 
         return cparams;
     }
@@ -1357,6 +1387,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
             };
             instances.push_back(instance);
         }
@@ -1395,6 +1427,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
             };
             instances.push_back(instance);
         }
@@ -1433,6 +1467,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
             };
             instances.push_back(instance);
         }
@@ -1476,6 +1512,8 @@ struct test {
     bool                     repack;
     size_t                   fit_target;
     uint32_t                 fit_min_ctx;
+    size_t                   moe_cache_mib;
+    float                    moe_cache_cpu_share;
     int                      n_prompt;
     int                      n_gen;
     int                      n_depth;
@@ -1517,6 +1555,8 @@ struct test {
         repack         = inst.repack;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
+        moe_cache_mib       = inst.moe_cache_mib;
+        moe_cache_cpu_share = inst.moe_cache_cpu_share;
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
         n_depth        = inst.n_depth;
@@ -1576,6 +1616,7 @@ struct test {
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+            "moe_cache_mib",  "moe_cache_cpu_share",
             "n_prompt",       "n_gen",          "n_depth",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
@@ -1589,14 +1630,14 @@ struct test {
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
-            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+            field == "fit_target" || field == "fit_min_ctx" || field == "moe_cache_mib" || field == "flash_attn") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
             field == "embeddings" || field == "no_host" || field == "repack") {
             return BOOL;
         }
-        if (field == "avg_ts" || field == "stddev_ts") {
+        if (field == "avg_ts" || field == "stddev_ts" || field == "moe_cache_cpu_share") {
             return FLOAT;
         }
         if (field == "load_mode" || field == "lazy_mode") {
@@ -1676,6 +1717,8 @@ struct test {
                                             std::to_string(repack),
                                             std::to_string(fit_target),
                                             std::to_string(fit_min_ctx),
+                                            std::to_string(moe_cache_mib),
+                                            std::to_string(moe_cache_cpu_share),
                                             std::to_string(n_prompt),
                                             std::to_string(n_gen),
                                             std::to_string(n_depth),
@@ -2011,6 +2054,10 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
+        if (params.moe_cache_mib > 0) {
+            fields.emplace_back("moe_cache_mib");
+            fields.emplace_back("moe_cache_cpu_share");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
@@ -2456,10 +2503,12 @@ int llama_bench(int argc, char ** argv) {
                         exit(1);
                     }
 
-                    // store the context state for reuse in later runs
-                    cstate.depth = t.n_depth;
-                    cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
-                    llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
+                    // A long prompt can take several GiB. Only keep a copy if another run can use it.
+                    if (i + 1 < params.reps || ((size_t) params_idx < params_count && params_instances[params_idx].n_depth == t.n_depth)) {
+                        cstate.depth = t.n_depth;
+                        cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
+                        llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
+                    }
                 } else {
                     if (params.progress) {
                         fprintf(stderr, "llama-bench: benchmark %d/%zu: depth run %d/%d (cached)\n", params_idx, params_count,

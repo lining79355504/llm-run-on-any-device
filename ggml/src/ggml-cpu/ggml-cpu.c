@@ -2286,7 +2286,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
-                ggml_compute_forward_lightning_indexer(params, tensor);
+                ggml_compute_forward_lightning_indexer(params, tensor, NULL);
             } break;
         case GGML_OP_DSV4_HC_COMB:
             {
@@ -3266,6 +3266,14 @@ struct ggml_cplan ggml_graph_plan(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+static bool ggml_cpu_qsa_decode = true;
+static bool ggml_cpu_qsa_batch  = true;
+
+static bool ggml_cpu_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const uintptr_t x = (uintptr_t) a->data;
+    const uintptr_t y = (uintptr_t) b->data;
+    return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
+}
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
@@ -3278,6 +3286,32 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_GET_ROWS && node_n < cgraph->n_nodes - 2 && cgraph->nodes[node_n + 2]->op == GGML_OP_LIGHTNING_INDEXER) {
+        const enum ggml_op ops[] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER };
+        const int outputs[] = { node_n + 2 };
+        const struct ggml_tensor * keys = node->src[0];
+        const struct ggml_tensor * rows = node->src[1];
+        const struct ggml_tensor * view = cgraph->nodes[node_n + 1];
+        struct ggml_tensor * score = cgraph->nodes[node_n + 2];
+
+        // The allocator may reuse the gather inputs for the scores.
+        if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops, outputs, 1) &&
+                view->src[0] == node && score->src[1] == view && ggml_is_matrix(score) &&
+                ggml_node_get_use_count(cgraph, node_n) == 1 && ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                ggml_is_matrix(keys) && keys->ne[0] == view->ne[0] && keys->nb[0] == ggml_type_size(keys->type) &&
+                rows->type == GGML_TYPE_I32 && ggml_is_vector(rows) && ggml_is_contiguous(rows) &&
+                rows->ne[0] == score->ne[0] && node->type == GGML_TYPE_F32 &&
+                !ggml_cpu_tensors_overlap(keys, score) && !ggml_cpu_tensors_overlap(rows, score)) {
+            if (ggml_cpu_qsa_decode && ggml_is_vector(score)) {
+                ggml_compute_forward_lightning_indexer(params, score, node);
+                return 2;
+            }
+            if (ggml_cpu_qsa_batch && !ggml_is_vector(score) && ggml_cpu_try_gather_indexer_batch(params, score, node)) {
+                return 2;
+            }
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
@@ -4137,6 +4171,10 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+            env = getenv("GGML_CPU_QSA_DECODE");
+            ggml_cpu_qsa_decode = env == NULL || strcmp(env, "0") != 0;
+            env = getenv("GGML_CPU_QSA_BATCH");
+            ggml_cpu_qsa_batch = env == NULL || strcmp(env, "0") != 0;
         }
 
         is_first_call = false;

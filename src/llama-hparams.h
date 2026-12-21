@@ -368,6 +368,8 @@ struct llama_hparams {
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
+    bool     indexer_kpool_pin_edges = false;
+    uint32_t qsa_hot_rows = 0;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;
