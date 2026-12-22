@@ -26,10 +26,10 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
     }
 }
 
-static uint32_t qwen4exp_retrieval_param(const char * name) {
+static uint32_t qwen4exp_retrieval_param(const char * name, uint32_t fallback = 0) {
     const char * value = std::getenv(name);
     if (!value) {
-        return 0;
+        return fallback;
     }
     const char * end = value + std::strlen(value);
     uint32_t n = 0;
@@ -95,10 +95,31 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                         hparams.indexer_kpool, hparams.indexer_top_k));
     }
     if (arch == LLM_ARCH_QWEN4EXP) {
+        hparams.qsa_log_every = qwen4exp_retrieval_param("LLAMA_QSA_LOG_EVERY", 32);
+        const uint32_t compact = qwen4exp_retrieval_param("LLAMA_QSA_COMPACT_ROWS", 1);
+        if (compact > 1) {
+            throw std::invalid_argument("LLAMA_QSA_COMPACT_ROWS must be 0 or 1");
+        }
+        hparams.qsa_compact_rows = compact != 0;
+        const uint32_t split = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_LORA_SPLIT", 1);
+        if (split > 1) {
+            throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
+        }
+        hparams.moe_cache_lora_split = split != 0;
         hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
         if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
             throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
         }
+        const uint32_t hot_split = qwen4exp_retrieval_param("LLAMA_QSA_HOT_SPLIT", 1);
+        if (hot_split > 1) {
+            throw std::invalid_argument("LLAMA_QSA_HOT_SPLIT must be 0 or 1");
+        }
+        hparams.qsa_hot_split = hparams.qsa_hot_rows && hot_split;
+        const uint32_t hot_pack = qwen4exp_retrieval_param("LLAMA_QSA_HOT_PACK");
+        if (hot_pack > 1) {
+            throw std::invalid_argument("LLAMA_QSA_HOT_PACK must be 0 or 1");
+        }
+        hparams.qsa_hot_pack = hparams.qsa_hot_rows && hot_pack;
         const uint32_t block = qwen4exp_retrieval_param("LLAMA_QSA_BLOCK_SIZE");
         const uint32_t count = qwen4exp_retrieval_param("LLAMA_QSA_TOP_BLOCKS");
         if (block || count) {
@@ -916,11 +937,13 @@ public:
         return res;
     }
 
-    // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
-    // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
-    // size, so the prompt-size reserve graph covers them all
-    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
-        return n_group*GGML_PAD(n_sel, 256);
+    int64_t n_sel_rows(int64_t n_top, bool compact) const {
+        if (!compact || n_group == 1) {
+            return n_group*GGML_PAD(n_sel, 256);
+        }
+        // A group lists each picked pool once, plus a separate tail for each query.
+        const int64_t pools = std::min(pool_idxs->ne[1], n_group*n_top);
+        return GGML_PAD(pools*kpool + n_group*tail_idxs->ne[0], 256);
     }
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
@@ -929,11 +952,11 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) const {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : mctx->qsa_prompt_group();
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -983,7 +1006,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = inp->sel_group(cparams, ubatch);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1229,7 +1252,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        const int64_t n_res   = inp_kpool->n_sel_rows(n_top_pool, hparams.qsa_compact_rows);
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
@@ -1359,12 +1382,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_backend_t attn_backend = nullptr;
-    if (qwen4exp_host_kv(*this)) {
-        auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
-        attn_backend = hybrid->prepare_qsa(*this, il, k_write, v_write, k, v, sel_rows);
-    }
-
+    const auto * hybrid = qwen4exp_host_kv(*this) ? static_cast<const llama_memory_hybrid_idx_context *>(mctx) : nullptr;
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
@@ -1380,7 +1398,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, attn_backend);
+        const int64_t groups = sel_rows->ne[1];
+        const int64_t step = hybrid ? hybrid->qsa_chunk_groups(il, sel_rows) : groups;
+        auto attend = [&](ggml_tensor * queries, ggml_tensor * mask, ggml_tensor * rows) {
+            auto * keys = k;
+            auto * values = v;
+            auto * backend = hybrid ? hybrid->prepare_qsa(*this, il, k_write, v_write, keys, values, rows) : nullptr;
+            return build_attn_mha(queries, keys, values, mask, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, backend);
+        };
+        if (step == groups) {
+            cur = attend(q, sel, sel_rows);
+        } else {
+            std::vector<ggml_tensor *> parts;
+            for (int64_t first = 0; first < groups; first += step) {
+                const int64_t count = std::min(step, groups - first);
+                auto * queries = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_group*count, q->nb[1], q->nb[2], first*n_group*q->nb[2]);
+                auto * mask = ggml_view_4d(ctx0, sel, sel->ne[0], n_group, 1, count, sel->nb[1], sel->nb[2], sel->nb[3], first*sel->nb[3]);
+                auto * rows = ggml_view_2d(ctx0, sel_rows, sel_rows->ne[0], count, sel_rows->nb[1], first*sel_rows->nb[1]);
+                parts.push_back(attend(queries, mask, rows));
+                // Queue this attention before the next fill reuses its hot slots.
+                ggml_build_forward_expand(gf, parts.back());
+            }
+            for (size_t stride = 1; stride < parts.size(); stride *= 2) {
+                for (size_t i = 0; i + stride < parts.size(); i += 2*stride) {
+                    parts[i] = ggml_concat(ctx0, parts[i], parts[i + stride], 1);
+                }
+            }
+            cur = parts.front();
+        }
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
@@ -1389,7 +1434,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il, nullptr, nullptr, attn_backend);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il, nullptr, nullptr, hybrid ? backend_cpu : nullptr);
     }
     cb(cur, "kqv_out", il);
 

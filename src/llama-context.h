@@ -371,6 +371,10 @@ private:
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
 
+    uint32_t qsa_log_countdown = 0;
+    bool qsa_log_single = false;
+    bool qsa_log_pending = false;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 

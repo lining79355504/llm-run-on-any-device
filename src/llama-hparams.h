@@ -370,6 +370,11 @@ struct llama_hparams {
     bool     indexer_kpool_by_order = false;
     bool     indexer_kpool_pin_edges = false;
     uint32_t qsa_hot_rows = 0;
+    uint32_t qsa_log_every = 0;
+    bool qsa_hot_split = false;
+    bool qsa_hot_pack = false;
+    bool qsa_compact_rows = false;
+    bool moe_cache_lora_split = false;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;

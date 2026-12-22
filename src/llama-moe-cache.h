@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama-adapter.h"
 
 #include <map>
 #include <memory>
@@ -19,6 +20,8 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+
+    bool has_lora(const llama_adapter_loras & adapters) const;
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -60,6 +63,8 @@ public:
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
+
+    void log_live_stats() const;
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none

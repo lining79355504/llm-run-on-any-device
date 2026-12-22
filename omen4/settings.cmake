@@ -17,6 +17,12 @@ omen_default(BLOCK_SIZE     0)
 omen_default(TOP_BLOCKS     0)
 # Hot K/V rows per GPU QSA layer. Zero keeps the normal cache placement.
 omen_default(KV_HOT_ROWS    0)
+omen_default(KV_HOT_SPLIT   ON)
+omen_default(KV_HOT_PACK    OFF)
+# Log every N microbatches. Zero disables runtime samples.
+omen_default(QSA_LOG_EVERY  32)
+omen_default(COMPACT_ROWS   ON)
+omen_default(MOE_LORA_SPLIT ON)
 omen_default(BATCH          128)
 omen_default(UBATCH         32)
 omen_default(CPU_MOE_LAYERS 40)

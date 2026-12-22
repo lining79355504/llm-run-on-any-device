@@ -1105,6 +1105,9 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+    bool time_lookups = false;
+    size_t host_lookups = 0;
+    int64_t ids_wait_us = 0, plan_us = 0, submit_us = 0;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1217,6 +1220,7 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        time_lookups = model.hparams.qsa_log_every != 0;
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -2180,6 +2184,18 @@ struct llama_moe_cache::impl {
         g.dev.dev_newer = true;
     }
 
+    static std::array<int64_t, 2> add_device_stats(stats & st, const group & g) {
+        std::array<int64_t, 2> counts;
+        ggml_backend_tensor_get(g.dev.clock, counts.data(), g.lru.clock.size()*sizeof(int64_t), sizeof(counts));
+        const size_t copied = counts[1] - g.dev.counts[1];
+        st.hits   += counts[0] - g.dev.counts[0];
+        st.misses += copied;
+        for (const ggml_tensor * t : g.ref) {
+            st.bytes += copied*t->nb[2];
+        }
+        return counts;
+    }
+
     // copy the state of the cache of group g from the device to the host, if the device changed it
     void download(group & g) {
         if (!g.dev.dev_newer) {
@@ -2191,13 +2207,11 @@ struct llama_moe_cache::impl {
 
         std::vector<int32_t> map(ggml_nelements(g.dev.map));
         std::vector<int32_t> lists(ggml_nelements(g.dev.lru));
-        int64_t counts[2];
         ggml_backend_tensor_get(g.dev.map,      map.data(),          0, ggml_nbytes(g.dev.map));
         ggml_backend_tensor_get(g.dev.lru,      lists.data(),        0, ggml_nbytes(g.dev.lru));
         ggml_backend_tensor_get(g.dev.crf,      lru.crf.data(),      0, ggml_nbytes(g.dev.crf));
         ggml_backend_tensor_get(g.dev.last_use, lru.last_use.data(), 0, ggml_nbytes(g.dev.last_use));
         ggml_backend_tensor_get(g.dev.clock,    lru.clock.data(),    0, lru.clock.size()*sizeof(int64_t));
-        ggml_backend_tensor_get(g.dev.clock,    counts,              lru.clock.size()*sizeof(int64_t), sizeof(counts));
 
         for (int32_t il : g.layers) {
             for (int32_t e = 0; e < lru.n_expert; ++e) {
@@ -2228,19 +2242,10 @@ struct llama_moe_cache::impl {
         }
 
         // the lookups within the graph are of small ubatches
-        size_t expert_bytes = 0;
-        for (const ggml_tensor * t : g.ref) {
-            expert_bytes += t->nb[2];
-        }
-        stats_small.hits   += counts[0] - g.dev.counts[0];
-        stats_small.misses += counts[1] - g.dev.counts[1];
-        stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
-
-        // the device counts the misses that it copied, the host part the others
+        const auto counts = add_device_stats(stats_small, g);
         const size_t n_cpu = hp.n_cpu.exchange(0);
         stats_small.misses += n_cpu;
         stats_small.cpu    += n_cpu;
-
         g.dev.counts[0] = counts[0];
         g.dev.counts[1] = counts[1];
         g.dev.dev_newer = false;
@@ -2491,8 +2496,10 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
+        const int64_t t_ids = time_lookups ? ggml_time_us() : 0;
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const int64_t t_plan = time_lookups ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2522,6 +2529,7 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        const int64_t t_submit = time_lookups ? ggml_time_us() : 0;
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -2569,6 +2577,12 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        if (time_lookups) {
+            ++host_lookups;
+            ids_wait_us += t_plan - t_ids;
+            plan_us += t_submit - t_plan;
+            submit_us += ggml_time_us() - t_submit;
+        }
 
         return true;
     }
@@ -2996,6 +3010,36 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
+// Read just the two counters after the scheduler has synchronized. Keep the device's LRU state in place.
+void llama_moe_cache::log_live_stats() const {
+    impl::stats st = pimpl->stats_small;
+    const size_t n_cpu = pimpl->hp.n_cpu.load();
+    for (const auto & g : pimpl->groups) {
+        if (g.dev.dev_newer) {
+            impl::add_device_stats(st, g);
+        }
+    }
+    st.hits   += pimpl->stats_large.hits;
+    st.misses += pimpl->stats_large.misses + n_cpu;
+    st.cpu    += pimpl->stats_large.cpu + n_cpu;
+    st.bytes  += pimpl->stats_large.bytes;
+    const size_t n = st.hits + st.misses;
+    if (n) {
+        size_t borrowed = 0;
+        for (const auto & d : pimpl->devices) {
+            if (d.borrow.buf) {
+                borrowed += d.borrow.n_bytes;
+            }
+        }
+        LLAMA_LOG_INFO("MoE cache total: hits=%zu misses=%zu hit=%.2f%% cpu_misses=%zu uploaded=%.2f MiB uploaded_bytes=%zu borrowed_bytes=%zu "
+                "host_lookups=%zu ids_wait_ms=%.3f plan_ms=%.3f submit_ms=%.3f\n",
+                st.hits, st.misses, 100.0*st.hits/n, st.cpu, st.bytes/1048576.0, st.bytes, borrowed,
+                pimpl->host_lookups, pimpl->ids_wait_us/1000.0, pimpl->plan_us/1000.0, pimpl->submit_us/1000.0);
+    } else {
+        LLAMA_LOG_INFO("MoE cache total: no cached lookups yet\n");
+    }
+}
+
 bool llama_moe_cache::required(const llama_model & model) {
     for (const auto & layer : model.layers) {
         const auto experts = llama_moe_cache_layer_experts(layer);
@@ -3033,6 +3077,17 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
 
+bool llama_moe_cache_layer::has_lora(const llama_adapter_loras & adapters) const {
+    for (const auto & adapter : adapters) {
+        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+            if (w && adapter.first->get_weight(w)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -3058,8 +3113,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.res->add_input(std::move(input));
     }
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    // An adapter on a routed projection would apply the same delta in both paths.
+    const bool split_ok = g.loras->empty() || (g.hparams.moe_cache_lora_split && !layer.has_lora(*g.loras));
+    bool cpu_part = !layer.weight_before_ffn && split_ok;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -3134,7 +3190,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool two_pass = !layer.biases && split_ok;
 
         llama_moe_cache_lookup res;
         res.il    = il;

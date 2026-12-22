@@ -4272,8 +4272,43 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void scatter_kv_rows(const uint32_t * packed, uint32_t * k, uint32_t * v,
+                                      size_t nk, size_t nv, size_t capacity) {
+    const uint32_t * row = packed + blockIdx.x*(1 + nk + nv);
+    const size_t slot = row[0];
+    if (slot >= capacity) {
+        return;
+    }
+    for (size_t i = threadIdx.x; i < nk; i += blockDim.x) {
+        k[slot*nk + i] = row[1 + i];
+    }
+    for (size_t i = threadIdx.x; i < nv; i += blockDim.x) {
+        v[slot*nv + i] = row[1 + nk + i];
+    }
+}
+
+static void ggml_backend_cuda_scatter_kv_rows(ggml_backend_t backend, ggml_tensor * k, ggml_tensor * v,
+                                               const ggml_tensor * packed, size_t n) {
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    const size_t stride = sizeof(uint32_t) + k->nb[2] + v->nb[2];
+    GGML_ASSERT(k->nb[2] % 4 == 0 && v->nb[2] % 4 == 0 && k->ne[2] == v->ne[2]);
+    GGML_ASSERT(n > 0 && n <= INT32_MAX && n <= ggml_nbytes(packed)/stride);
+    ggml_cuda_set_device(ctx->device);
+    scatter_kv_rows<<<(unsigned int) n, 128, 0, ctx->stream()>>>(
+            static_cast<const uint32_t *>(packed->data), static_cast<uint32_t *>(k->data), static_cast<uint32_t *>(v->data),
+            k->nb[2]/4, v->nb[2]/4, k->ne[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_scatter_kv_rows") == 0) {
+        return (void *)ggml_backend_cuda_scatter_kv_rows;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

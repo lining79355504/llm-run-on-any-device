@@ -396,6 +396,24 @@ struct case_qsa_hot : ctx_test {
             CTX_REQUIRE(compare_logits(expected.data(), actual.data(), expected.size()).nmse() <= NMSE_THRESHOLD,
                     "QSA logits changed after restoring over a different history");
         }
+        // Exercise a partial last group and compare all positions against single-query attention.
+        common_batch batch(ctx.get());
+        for (llama_pos pos = 642; pos < 671; ++pos) {
+            batch.add(gen_token(n_vocab, 0, pos), pos, 0, true);
+        }
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "grouped queries failed");
+        std::vector<float> grouped;
+        for (int i = 0; i < 29; ++i) {
+            const float * logits = llama_get_logits_ith(ctx.get(), i);
+            CTX_REQUIRE(logits, "missing grouped output");
+            grouped.insert(grouped.end(), logits, logits + n_vocab);
+        }
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state) && query(actual), "could not replay prefix");
+        for (llama_pos pos = 642; pos < 671; ++pos) {
+            CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, pos), pos) && get_current_logits(ctx.get(), actual), "single query failed");
+            CTX_REQUIRE(compare_logits(grouped.data() + (pos - 642)*n_vocab, actual.data(), n_vocab).nmse() <= NMSE_THRESHOLD,
+                    "grouped QSA output differs from single queries");
+        }
         return case_result::pass();
     }
 };

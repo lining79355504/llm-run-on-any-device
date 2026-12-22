@@ -211,6 +211,10 @@ extern "C" {
 
     // Common functions that may be obtained using ggml_backend_reg_get_proc_address
 
+    // Scatter n packed records [uint32_t slot, raw K, raw V] on the backend stream. Slots must be unique.
+    typedef void (*ggml_backend_scatter_kv_rows_t)(ggml_backend_t backend, struct ggml_tensor * k, struct ggml_tensor * v,
+            const struct ggml_tensor * packed, size_t n);
+
     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
     typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
 

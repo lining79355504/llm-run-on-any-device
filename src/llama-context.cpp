@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -653,6 +654,19 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+            const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+                    llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+                    rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+                    cparams.moe_cache_cpu_share, (int) hparams.moe_cache_lora_split, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack);
+            if (!hparams.indexer_kpool) {
+                LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
+            }
+        } else if (!model.no_alloc() && (getenv("LLAMA_QSA_LOG_EVERY") || getenv("LLAMA_QSA_HOT_ROWS") || getenv("LLAMA_QSA_BLOCK_SIZE"))) {
+            LLAMA_LOG_INFO("QSA inactive: arch=%s, these settings apply only to qwen4exp\n", llm_arch_name(model.arch));
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
@@ -1234,6 +1248,14 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+
+    if (qsa_log_pending) {
+        static_cast<const llama_memory_hybrid_idx *>(memory.get())->log_hot_stats();
+        if (moe_cache) {
+            moe_cache->log_live_stats();
+        }
+        qsa_log_pending = false;
+    }
 }
 
 const llama_model & llama_context::get_model() const {
@@ -2081,6 +2103,19 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         }
     }
 
+    if (model.arch == LLM_ARCH_QWEN4EXP && !loras->empty()) {
+        size_t routed = 0, adapted = 0;
+        for (const auto & l : model.layers) {
+            if (l.ffn_down_exps) {
+                ++routed;
+                const llama_moe_cache_layer layer = { -1, l.ffn_up_exps, l.ffn_gate_exps, l.ffn_down_exps, l.ffn_gate_up_exps, false, false };
+                adapted += layer.has_lora(*loras);
+            }
+        }
+        LLAMA_LOG_INFO("MoE LoRA: adapters=%zu routed_layers_modified=%zu/%zu split_blocked_by_lora=%zu cache=%s\n",
+                loras->size(), adapted, routed, model.hparams.moe_cache_lora_split ? adapted : routed, moe_cache ? "on" : "off");
+    }
+
     sched_need_reserve = true;
 }
 
@@ -2200,6 +2235,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    const uint32_t every = model.hparams.qsa_log_every;
+    if (every && mctx && model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool) {
+        const bool single = ubatch.n_tokens == 1;
+        if (qsa_log_countdown == 0 || qsa_log_single != single) {
+            static_cast<const llama_memory_hybrid_idx_context *>(mctx)->log_qsa(ubatch, sched.get(), res->get_gf());
+            qsa_log_single = single;
+            qsa_log_pending = true;
+            qsa_log_countdown = every;
+        }
+        --qsa_log_countdown;
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3285,6 +3332,16 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // Each extra QSA chunk has its own views, hot fill, attention and output join.
+    if (model.hparams.qsa_hot_split && cparams.n_ubatch > 1) {
+        const uint32_t chunks = std::min(cparams.n_ubatch, llama_memory_hybrid_idx_context::max_qsa_chunks);
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            if (model.hparams.dsv4_compress_ratios[il]) {
+                res += 16u*(chunks - 1);
+            }
+        }
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

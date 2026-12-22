@@ -1,0 +1,1351 @@
+diff --git a/common/log.cpp b/common/log.cpp
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -560,6 +560,11 @@
+ 
+ void common_log_default_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+     auto verbosity = common_log_get_verbosity(level);
++    // Show runtime cache diagnostics at the normal server verbosity without the model loader trace.
++    if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
++            strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
++        verbosity = LOG_LEVEL_INFO;
++    }
+     if (verbosity <= common_log_verbosity_thold) {
+         common_log_add(common_log_main(), level, "%s", text);
+     }
+diff --git a/omen4/README.md b/omen4/README.md
+--- a/omen4/README.md
++++ b/omen4/README.md
+@@ -1,6 +1,64 @@
+ # Qwen4-35B-A3B on an OMEN 4
+ 
+ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
++
++## V6 - Diagnose low GPU activity with a LoRA
++
++Use CUDA Toolkit 12.x with support for sm_61 and build from this source directory. Reuse a compatible build-cuda directory or configure a fresh one. Leave the server stopped during the comparison so it does not reserve VRAM.
++
++```powershell
++cmake -S . -B build-cuda -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF
++cmake --build build-cuda --config Release --parallel 3 --target llama-server llama-completion
++$model = '../Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
++$lora = '../Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf'
++cmake "-DMODEL=$model" "-DLORA=$lora" -P omen4/compare.cmake
++```
++
++The comparison runs llama-completion sequentially with the same model, LoRA, seeded sampler chain, text, 64 output tokens, quantized KV, Flash Attention and expert placement. It saves rates.csv and numbered logs under build-omen4-results. It excludes HTTP, chat templates and server prompt reuse. Replace the synthetic text with `"-DPROMPT=D:/docs/sample.txt"` to replay a local prompt. Check prompt token counts and keep the text within each tested context. Check the actual cache MiB, batch and load mode in each log because automatic fitting depends on free memory. Use `-DMOE_CACHE_MIB=256` to fix the requested expert budget when there is enough free VRAM. Compare repeated runs in reverse order to check for thermal throttling.
++
++| Profile | Difference from current |
++| --- | --- |
++| previous | V5 behavior for grouped lists and LoRA splitting in this build. Runtime logging stays on. |
++| current | 510000 context, 99 GPU layers requested, routed weights on CPU, automatic expert cache, CPU share 0.4, native pooling, hot rows off. |
++| share0 | Set CPU share to zero. |
++| short | Reserve 32768 cells for the same prompt. |
++| split_off, compact_off | Turn off just the LoRA optimization or grouped list optimization. |
++| pascal_off | Disable the experimental Pascal row kernel. Check whether the probe switched to a mask. |
++| ub128 | Set batch 512 and microbatch 128. |
++| cache_off | Disable automatic expert cache fitting and the expert cache. |
++| tier | Keep QSA history in RAM with 8192 hot rows per assigned layer. |
++
++The first four profiles run by default. For a second pass choose specific profiles, for example `cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;ub128;tier;cache_off" -P omen4/compare.cmake`. Use `-DCTX=32768` for shorter-context trials. To fix a smaller GPU layer request use `-DLAYERS=5`. For a baseline from an older source tree, run its compatible llama-completion using `-DBIN_DIR=...` with the same input and flags.
++
++### Run the server
++
++The following local example retains the model, adapter, context, expert placement and sampler order. It binds to loopback for benchmarking. The server reads environment variables when loading the model. Editing settings.cmake affects the generated scripts only.
++
++```powershell
++Remove-Item Env:LLAMA_KV_ROWS_DISABLE -ErrorAction SilentlyContinue
++$env:LLAMA_QSA_LOG_EVERY = '16'
++$env:LLAMA_QSA_COMPACT_ROWS = '1'
++$env:LLAMA_MOE_CACHE_LORA_SPLIT = '1'
++$env:LLAMA_QSA_BLOCK_SIZE = '0'
++$env:LLAMA_QSA_TOP_BLOCKS = '0'
++$env:LLAMA_QSA_HOT_ROWS = '0'
++& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -cmoe --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 510000 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-server.log
++```
++
++Use `nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,clocks.sm,temperature.gpu --format=csv -l 1` in a second terminal. On Windows look at the CUDA or Compute engine and shared GPU memory. Check system RAM, disk activity and hard page faults. Loading 3 GiB of buffers alone says little about time spent computing. If the model is spilling into shared GPU memory or the OS is paging, test the short profile and fewer GPU layers before raising the expert cache budget.
++
++### Read the logs
++
++* `QSA config` reports the actual pooling ratio and budget and whether row lists are enabled. Verify the GGUF architecture. With another architecture, setting LLAMA_QSA_LOG_EVERY explicitly prints an inactive message. The first sample can be warmup.
++* `QSA sample` describes the last query in a sampled microbatch. The default period is 32 microbatches, with a sample on the first call and on transitions between one and multiple tokens. Use 1 for detailed debugging and 0 to disable periodic reporting. A singleton can also be a prompt remainder.
++* `logical_selected` counts complete selected blocks plus the unfinished tail, using the query's actual causal rank and top-k budget. `skipped` is the fraction of visible rows outside that selection. Short prompts often skip nothing. A mask can still scan all keys. `list_slots` is the largest padded row-list allocation in the sampled graph. Grouped prompt lists combine several queries. Compact mode bounds the union by the number of pools and rounds once per group. It preserves the learned block size and selection budget.
++* `FA`, `rows`, `index` and `MM_ID` show GPU-assigned nodes over all nodes for Flash Attention, its row-list subset, the indexer and expert matrix multiplies. These counts describe placement. A split path can have both CPU and GPU nodes even when the CPU receives no misses. Use the GPU time series and rates.csv to judge speed.
++* `hot=off` leaves standard cache placement in place. `cpu_over_capacity` means the whole batch could require more slots than the tier holds. `fits` describes capacity only. Check GPU row nodes and actual lookups. `QSA hot total` counts physical accesses across hot layers including any CPU mirror. Copied bytes are K and V payloads only. Reused bytes estimate transfers avoided relative to refilling those same listed rows. Totals include warmup and previous requests. Use differences between samples. Neither the hit rate nor the skip fraction measures answer accuracy or semantic recall.
++* `MoE LoRA` reports how many routed layers the adapter modifies. These layers keep the original single path to avoid applying a delta twice. Other eligible Qwen4Exp layers can share misses and overlap copies. Check `common_moe_cache_fit` and `moe_cache` for the actual allocation. Zero means there is no expert cache. The requested share applies to misses once the cache fills. `MoE cache total` reports cached lookups, CPU misses and upload payload at normal synchronization points. It excludes uncached large-batch expert traffic and initial population. Small batches can use the cache up to 32 tokens subject to slot and backend limits.
++
++### Local validation
++
++Two CPU backends on an Apple M4 simulated device placement. With synthetic Qwen4Exp weights and Q4_0 KV, the 32768-token prompt and 256 generated steps in the V5 test below reproduced the same logits. The last query selected 2048 of 33024 logical rows. Across hot layers 193998 hits and 338354 misses produced 97445952 copied bytes, matching independent backend transfer counts. Changing the adapter on a second two-layer fixture from attention only to one routed layer to both routed layers blocked splitting on 0, 1 and 2 layers respectively. All logits matched V5. At a two-slot expert budget, CPU share 0.4 and an attention-only adapter, the expert cache counted 452.25 MiB of uploads with the old rule and 195.75 MiB with the new rule. These tests do not measure CUDA throughput or the real adapter.
+ 
+ ## Check the CPU without model weights
+ 
+@@ -126,6 +184,9 @@
+ | --- | --- | --- |
+ | OPTIMIZE | ON | OFF restores native QSA pooling, disables the optional CPU and Pascal paths, uses INDEX_TYPE=same and turns off hot KV, expert caching and speculation. It retains the chosen KV type, placement and batch sizes. |
+ | KV_HOT_ROWS | 0 | Hot K/V slots per assigned QSA layer. Choose a multiple of 256. A positive value defaults LAYERS to 5. |
++| QSA_LOG_EVERY | 32 | Microbatches between runtime samples. Set 0 for startup and shutdown only. |
++| COMPACT_ROWS | ON | Reduce padding for grouped prompt row lists on Qwen4Exp. |
++| MOE_LORA_SPLIT | ON | Permit expert splitting on Qwen4Exp layers whose routed projections have no LoRA. |
+ | BLOCK_SIZE | 0 | Native QSA pools at 0. Choose 64 or 128 for block retrieval. |
+ | TOP_BLOCKS | 0 | Complete block budget, including the first and latest blocks. Zero derives it from the model. |
+ | QSA_DECODE | ON | Fuse single-query CPU indexer gathers. |
+diff --git a/omen4/changes.patch b/omen4/changes.patch
+--- a/omen4/changes.patch
++++ b/omen4/changes.patch
+@@ -1,3 +1,17 @@
++--- a/common/log.cpp
+++++ b/common/log.cpp
++@@ -560,6 +560,11 @@
++ 
++ void common_log_default_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
++     auto verbosity = common_log_get_verbosity(level);
+++    // Show runtime cache diagnostics at the normal server verbosity without the model loader trace.
+++    if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
+++            strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
+++        verbosity = LOG_LEVEL_INFO;
+++    }
++     if (verbosity <= common_log_verbosity_thold) {
++         common_log_add(common_log_main(), level, "%s", text);
++     }
+ --- a/ggml/src/ggml-cpu/ggml-cpu.c
+ +++ b/ggml/src/ggml-cpu/ggml-cpu.c
+ @@ -2286,7 +2286,7 @@
+@@ -255,6 +269,103 @@
+  
+          // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+          // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
++--- a/src/llama-context.cpp
+++++ b/src/llama-context.cpp
++@@ -7,6 +7,7 @@
++ #include "llama-batch.h"
++ #include "llama-io.h"
++ #include "llama-memory.h"
+++#include "llama-memory-hybrid-idx.h"
++ #include "llama-mmap.h"
++ #include "llama-model.h"
++ #include "llama-moe-cache.h"
++@@ -653,6 +654,19 @@
++ 
++         sched_reserve();
++ 
+++        if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+++            const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+++            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d\n",
+++                    llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+++                    rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+++                    cparams.moe_cache_cpu_share, (int) hparams.moe_cache_lora_split);
+++            if (!hparams.indexer_kpool) {
+++                LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
+++            }
+++        } else if (!model.no_alloc() && (getenv("LLAMA_QSA_LOG_EVERY") || getenv("LLAMA_QSA_HOT_ROWS") || getenv("LLAMA_QSA_BLOCK_SIZE"))) {
+++            LLAMA_LOG_INFO("QSA inactive: arch=%s, these settings apply only to qwen4exp\n", llm_arch_name(model.arch));
+++        }
+++
++         if (!cparams.flash_attn) {
++             if (ggml_is_quantized(params.type_v)) {
++                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
++@@ -1234,6 +1248,14 @@
++ 
++     n_queued_tokens = 0;
++     t_compute_start_us = 0;
+++
+++    if (qsa_log_pending) {
+++        static_cast<const llama_memory_hybrid_idx *>(memory.get())->log_hot_stats();
+++        if (moe_cache) {
+++            moe_cache->log_live_stats();
+++        }
+++        qsa_log_pending = false;
+++    }
++ }
++ 
++ const llama_model & llama_context::get_model() const {
++@@ -2081,6 +2103,19 @@
++         }
++     }
++ 
+++    if (model.arch == LLM_ARCH_QWEN4EXP && !loras->empty()) {
+++        size_t routed = 0, adapted = 0;
+++        for (const auto & l : model.layers) {
+++            if (l.ffn_down_exps) {
+++                ++routed;
+++                const llama_moe_cache_layer layer = { -1, l.ffn_up_exps, l.ffn_gate_exps, l.ffn_down_exps, l.ffn_gate_up_exps, false, false };
+++                adapted += layer.has_lora(*loras);
+++            }
+++        }
+++        LLAMA_LOG_INFO("MoE LoRA: adapters=%zu routed_layers_modified=%zu/%zu split_blocked_by_lora=%zu cache=%s\n",
+++                loras->size(), adapted, routed, model.hparams.moe_cache_lora_split ? adapted : routed, moe_cache ? "on" : "off");
+++    }
+++
++     sched_need_reserve = true;
++ }
++ 
++@@ -2200,6 +2235,18 @@
++         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
++         ret = status;
++         return nullptr;
+++    }
+++
+++    const uint32_t every = model.hparams.qsa_log_every;
+++    if (every && mctx && model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool) {
+++        const bool single = ubatch.n_tokens == 1;
+++        if (qsa_log_countdown == 0 || qsa_log_single != single) {
+++            static_cast<const llama_memory_hybrid_idx_context *>(mctx)->log_qsa(ubatch, sched.get(), res->get_gf());
+++            qsa_log_single = single;
+++            qsa_log_pending = true;
+++            qsa_log_countdown = every;
+++        }
+++        --qsa_log_countdown;
++     }
++ 
++     ret = GGML_STATUS_SUCCESS;
++--- a/src/llama-context.h
+++++ b/src/llama-context.h
++@@ -370,6 +370,10 @@
++     llama_memory_ptr memory;
++     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
++     llama_moe_cache_ptr moe_cache;
+++
+++    uint32_t qsa_log_countdown = 0;
+++    bool qsa_log_single = false;
+++    bool qsa_log_pending = false;
++ 
++     // decode output (2-dimensional array: [n_outputs][n_vocab])
++     buffer_view<float> logits = {nullptr, 0};
+ --- a/src/llama-graph.cpp
+ +++ b/src/llama-graph.cpp
+ @@ -3294,7 +3294,8 @@
+@@ -302,12 +413,15 @@
+  
+ --- a/src/llama-hparams.h
+ +++ b/src/llama-hparams.h
+-@@ -368,6 +368,8 @@
++@@ -368,6 +368,11 @@
+      uint32_t indexer_kpool_row = 3;
+      // pools are consecutive cells in sequence order, not runs of consecutive positions
+      bool     indexer_kpool_by_order = false;
+ +    bool     indexer_kpool_pin_edges = false;
+ +    uint32_t qsa_hot_rows = 0;
+++    uint32_t qsa_log_every = 0;
+++    bool qsa_compact_rows = false;
+++    bool moe_cache_lora_split = false;
+      // MSA
+      uint32_t indexer_block_size  = 0;
+      uint32_t indexer_local_blocks = 0;
+@@ -618,11 +732,33 @@
+  // The last padded pool is always unused.
+  uint32_t kpool_pad(uint32_t n_pool) {
+      return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+-@@ -380,7 +605,14 @@
++@@ -380,7 +605,36 @@
+  
+  }
+  
+ -llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+++void llama_memory_hybrid_idx::log_hot_stats() const {
+++    if (hot.empty()) {
+++        return;
+++    }
+++    uint64_t hits = 0, misses = 0, evictions = 0, copied = 0, reused = 0;
+++    for (const auto & entry : hot) {
+++        const auto & layer = *entry.second;
+++        const size_t bytes = layer.k->nb[2] + layer.v->nb[2];
+++        hits += layer.hits;
+++        misses += layer.misses;
+++        evictions += layer.evictions;
+++        copied += layer.misses*bytes;
+++        reused += layer.hits*bytes;
+++    }
+++    if (hits + misses) {
+++        LLAMA_LOG_INFO("QSA hot total: hits=%" PRIu64 " misses=%" PRIu64 " hit=%.2f%% evictions=%" PRIu64 " copied_bytes=%" PRIu64 " reused_bytes=%" PRIu64 "\n",
+++                hits, misses, 100.0*hits/(hits + misses), evictions, copied, reused);
+++    } else {
+++        LLAMA_LOG_INFO("QSA hot total: no hot row lookups yet\n");
+++    }
+++}
+++
+ +llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+ +    for (auto & [il, layer] : hot) {
+ +        if (!hot_bufs.no_alloc) {
+@@ -634,7 +770,7 @@
+  
+  const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
+      GGML_ASSERT(kpool_lay != nullptr);
+-@@ -621,6 +853,12 @@
++@@ -621,6 +875,12 @@
+  
+      // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
+      if (res && kpool_track()) {
+@@ -647,10 +783,63 @@
+          mem->kpool_layout_update();
+          if (!kpool_st) {
+              kpool_st = std::make_unique<kpool_state>();
+-@@ -650,6 +888,42 @@
++@@ -650,6 +910,95 @@
+  
+  const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
+      return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+++}
+++
+++void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const {
+++    if (!kpool_track() || !mem->get_kpool_by_order()) {
+++        return;
+++    }
+++    const uint32_t i = ubatch.n_tokens - 1;
+++    const auto & sinfo = sinfos_kpool[i_cur];
+++    const auto & sq = mem->kpool_layout_get().seqs[ubatch.seq_id[i][0]];
+++    const int64_t rank = kpool_rank(sq.cells, ubatch.pos[i], sinfo.idxs[i / sinfo.size()][i % sinfo.size()]);
+++    if (rank < 0) {
+++        return;
+++    }
+++    const uint32_t visible = (uint32_t) (rank + 1);
+++    const uint32_t block = mem->get_kpool();
+++    const uint32_t pools = std::min(visible/block, mem->hparams_idx.indexer_top_k/block);
+++    const uint32_t selected = pools*block + visible%block;
+++
+++    struct placement {
+++        int gpu = 0, total = 0;
+++    } fa, rows, index, moe;
+++    int64_t list_slots = 0;
+++    for (int j = 0; j < ggml_graph_n_nodes(gf); ++j) {
+++        auto * node = ggml_graph_node(gf, j);
+++        if (node->op != GGML_OP_FLASH_ATTN_EXT && node->op != GGML_OP_LIGHTNING_INDEXER && node->op != GGML_OP_MUL_MAT_ID) {
+++            continue;
+++        }
+++        auto * backend = ggml_backend_sched_get_tensor_backend(sched, node);
+++        const bool gpu = backend && ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+++        auto count = [gpu](placement & p) { p.gpu += gpu; ++p.total; };
+++        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+++            count(fa);
+++            if (node->src[5]) {
+++                count(rows);
+++                list_slots = std::max(list_slots, ggml_nelements(node->src[5]));
+++            }
+++        } else if (node->op == GGML_OP_LIGHTNING_INDEXER) {
+++            count(index);
+++        } else {
+++            count(moe);
+++        }
+++    }
+++    if (index.total == 0) {
+++        return;
+++    }
+++    const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
+++    const int64_t bound = std::min<int64_t>(list_slots, mem->get_mem_attn()->get_size());
+++    const char * hot = !mem->hparams_idx.qsa_hot_rows ? "off" : !capacity ? "unavailable" :
+++            !rows.total ? "no_row_list" : bound > capacity ? "cpu_over_capacity" : "fits";
+++    LLAMA_LOG_INFO("QSA sample: ubatch=%u seq=%d last_visible=%u blocks=%u/%u tail=%u logical_selected=%u skipped=%.2f%% "
+++            "gpu_nodes/total: FA=%d/%d rows=%d/%d index=%d/%d MM_ID=%d/%d list_slots=%" PRId64 " hot=%s bound=%" PRId64 " capacity=%" PRId64 "\n",
+++            ubatch.n_tokens, ubatch.seq_id[i][0], visible, pools, visible/block, visible%block, selected, 100.0*(visible - selected)/visible,
+++            fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity);
+ +}
+ +
+ +ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
+@@ -690,7 +879,7 @@
+  }
+  
+  uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
+-@@ -727,18 +1001,22 @@
++@@ -727,18 +1076,22 @@
+          st.generation = 1;
+      }
+      st.is_new.resize(lay.n_pool_real, 0);
+@@ -719,7 +908,7 @@
+              ++st.n_new;
+          }
+      };
+-@@ -915,9 +1193,8 @@
++@@ -915,9 +1268,8 @@
+      }
+  
+      // pools are laid out per sequence
+@@ -731,7 +920,7 @@
+  
+      int32_t * pcell = (int32_t *) pool_cells->data;
+      int32_t * pidx  = (int32_t *) pool_idxs->data;
+-@@ -929,15 +1206,17 @@
++@@ -929,15 +1281,17 @@
+          std::fill(npos, npos + 4*n_new_g, 0);
+      }
+  
+@@ -752,7 +941,7 @@
+  
+          for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+              const uint32_t j = sq.pools[pi];
+-@@ -970,27 +1249,29 @@
++@@ -970,27 +1324,29 @@
+                  continue;
+              }
+  
+@@ -788,7 +977,7 @@
+              }
+              GGML_ASSERT(pad_cell < n_cells);
+              for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1000,7 +1281,6 @@
++@@ -1000,7 +1356,6 @@
+          }
+      }
+  
+@@ -796,7 +985,7 @@
+      for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+          pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+          for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1019,13 +1299,19 @@
++@@ -1019,13 +1374,19 @@
+              const llama_pos    p = ubatch->pos[i];
+  
+              T * row = data + (size_t) i*n_pool;
+@@ -823,15 +1012,16 @@
+              if (gm != nullptr) {
+ --- a/src/llama-memory-hybrid-idx.h
+ +++ b/src/llama-memory-hybrid-idx.h
+-@@ -84,6 +84,7 @@
++@@ -84,6 +84,8 @@
+  
+      // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+      bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+ +    bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
+++    void log_hot_stats() const;
+  
+      // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+      // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+-@@ -119,6 +120,13 @@
++@@ -119,6 +121,13 @@
+      void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+  
+  private:
+@@ -845,16 +1035,170 @@
+      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+      // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+      void state_drop(llama_seq_id seq_id);
+-@@ -203,6 +211,9 @@
++@@ -203,6 +212,11 @@
+  
+      // nullptr with no indexer
+      const llama_kv_cache_context * get_idx() const;
+ +
+++    void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
+++
+ +    ggml_backend_t prepare_qsa(const llm_graph_context & g, int32_t il, ggml_tensor * k_write, ggml_tensor * v_write,
+ +            ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const;
+  
+      // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
+      uint32_t get_n_stream() const;
++--- a/src/llama-moe-cache.cpp
+++++ b/src/llama-moe-cache.cpp
++@@ -2180,6 +2180,18 @@
++         g.dev.dev_newer = true;
++     }
++ 
+++    static std::array<int64_t, 2> add_device_stats(stats & st, const group & g) {
+++        std::array<int64_t, 2> counts;
+++        ggml_backend_tensor_get(g.dev.clock, counts.data(), g.lru.clock.size()*sizeof(int64_t), sizeof(counts));
+++        const size_t copied = counts[1] - g.dev.counts[1];
+++        st.hits   += counts[0] - g.dev.counts[0];
+++        st.misses += copied;
+++        for (const ggml_tensor * t : g.ref) {
+++            st.bytes += copied*t->nb[2];
+++        }
+++        return counts;
+++    }
+++
++     // copy the state of the cache of group g from the device to the host, if the device changed it
++     void download(group & g) {
++         if (!g.dev.dev_newer) {
++@@ -2191,13 +2203,11 @@
++ 
++         std::vector<int32_t> map(ggml_nelements(g.dev.map));
++         std::vector<int32_t> lists(ggml_nelements(g.dev.lru));
++-        int64_t counts[2];
++         ggml_backend_tensor_get(g.dev.map,      map.data(),          0, ggml_nbytes(g.dev.map));
++         ggml_backend_tensor_get(g.dev.lru,      lists.data(),        0, ggml_nbytes(g.dev.lru));
++         ggml_backend_tensor_get(g.dev.crf,      lru.crf.data(),      0, ggml_nbytes(g.dev.crf));
++         ggml_backend_tensor_get(g.dev.last_use, lru.last_use.data(), 0, ggml_nbytes(g.dev.last_use));
++         ggml_backend_tensor_get(g.dev.clock,    lru.clock.data(),    0, lru.clock.size()*sizeof(int64_t));
++-        ggml_backend_tensor_get(g.dev.clock,    counts,              lru.clock.size()*sizeof(int64_t), sizeof(counts));
++ 
++         for (int32_t il : g.layers) {
++             for (int32_t e = 0; e < lru.n_expert; ++e) {
++@@ -2228,19 +2238,10 @@
++         }
++ 
++         // the lookups within the graph are of small ubatches
++-        size_t expert_bytes = 0;
++-        for (const ggml_tensor * t : g.ref) {
++-            expert_bytes += t->nb[2];
++-        }
++-        stats_small.hits   += counts[0] - g.dev.counts[0];
++-        stats_small.misses += counts[1] - g.dev.counts[1];
++-        stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
++-
++-        // the device counts the misses that it copied, the host part the others
+++        const auto counts = add_device_stats(stats_small, g);
++         const size_t n_cpu = hp.n_cpu.exchange(0);
++         stats_small.misses += n_cpu;
++         stats_small.cpu    += n_cpu;
++-
++         g.dev.counts[0] = counts[0];
++         g.dev.counts[1] = counts[1];
++         g.dev.dev_newer = false;
++@@ -2996,6 +2997,28 @@
++ 
++ llama_moe_cache::~llama_moe_cache() = default;
++ 
+++// Read just the two counters after the scheduler has synchronized. Keep the device's LRU state in place.
+++void llama_moe_cache::log_live_stats() const {
+++    impl::stats st = pimpl->stats_small;
+++    const size_t n_cpu = pimpl->hp.n_cpu.load();
+++    for (const auto & g : pimpl->groups) {
+++        if (g.dev.dev_newer) {
+++            impl::add_device_stats(st, g);
+++        }
+++    }
+++    st.hits   += pimpl->stats_large.hits;
+++    st.misses += pimpl->stats_large.misses + n_cpu;
+++    st.cpu    += pimpl->stats_large.cpu + n_cpu;
+++    st.bytes  += pimpl->stats_large.bytes;
+++    const size_t n = st.hits + st.misses;
+++    if (n) {
+++        LLAMA_LOG_INFO("MoE cache total: hits=%zu misses=%zu hit=%.2f%% cpu_misses=%zu uploaded=%.2f MiB\n",
+++                st.hits, st.misses, 100.0*st.hits/n, st.cpu, st.bytes/1048576.0);
+++    } else {
+++        LLAMA_LOG_INFO("MoE cache total: no cached lookups yet\n");
+++    }
+++}
+++
++ bool llama_moe_cache::required(const llama_model & model) {
++     for (const auto & layer : model.layers) {
++         const auto experts = llama_moe_cache_layer_experts(layer);
++@@ -3033,6 +3056,17 @@
++     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
++ }
++ 
+++bool llama_moe_cache_layer::has_lora(const llama_adapter_loras & adapters) const {
+++    for (const auto & adapter : adapters) {
+++        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+++            if (w && adapter.first->get_weight(w)) {
+++                return true;
+++            }
+++        }
+++    }
+++    return false;
+++}
+++
++ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
++     const int32_t il = layer.il;
++     ggml_context * ctx0 = g.ctx0;
++@@ -3058,8 +3092,9 @@
++         g.res->add_input(std::move(input));
++     }
++ 
++-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
++-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+++    // An adapter on a routed projection would apply the same delta in both paths.
+++    const bool split_ok = g.loras->empty() || (g.hparams.moe_cache_lora_split && !layer.has_lora(*g.loras));
+++    bool cpu_part = !layer.weight_before_ffn && split_ok;
++     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
++         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
++     }
++@@ -3134,7 +3169,7 @@
++         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
++         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
++         // and a LoRA adds its delta for all the selected experts
++-        const bool two_pass = !layer.biases && g.loras->empty();
+++        const bool two_pass = !layer.biases && split_ok;
++ 
++         llama_moe_cache_lookup res;
++         res.il    = il;
++--- a/src/llama-moe-cache.h
+++++ b/src/llama-moe-cache.h
++@@ -1,6 +1,7 @@
++ #pragma once
++ 
++ #include "ggml-backend.h"
+++#include "llama-adapter.h"
++ 
++ #include <map>
++ #include <memory>
++@@ -19,6 +20,8 @@
++     ggml_tensor * gate_up_exps;
++     bool          weight_before_ffn; // the router weights scale the expert input
++     bool          biases;            // the gate or up projection of the experts has a bias
+++
+++    bool has_lora(const llama_adapter_loras & adapters) const;
++ };
++ 
++ // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
++@@ -60,6 +63,8 @@
++ 
++     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
++     static bool required(const llama_model & model);
+++
+++    void log_live_stats() const;
++ 
++     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
++     // for borrowed layers, the banks of the graph being built, nullptr if it has none
+ --- a/src/models/qwen4exp.cpp
+ +++ b/src/models/qwen4exp.cpp
+ @@ -4,7 +4,9 @@
+@@ -873,10 +1217,10 @@
+      }
+ +}
+ +
+-+static uint32_t qwen4exp_retrieval_param(const char * name) {
+++static uint32_t qwen4exp_retrieval_param(const char * name, uint32_t fallback = 0) {
+ +    const char * value = std::getenv(name);
+ +    if (!value) {
+-+        return 0;
+++        return fallback;
+ +    }
+ +    const char * end = value + std::strlen(value);
+ +    uint32_t n = 0;
+@@ -888,12 +1232,23 @@
+  }
+  
+  void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+-@@ -77,6 +93,35 @@
++@@ -77,6 +93,46 @@
+      if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
+          throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
+                                          hparams.indexer_kpool, hparams.indexer_top_k));
+ +    }
+ +    if (arch == LLM_ARCH_QWEN4EXP) {
+++        hparams.qsa_log_every = qwen4exp_retrieval_param("LLAMA_QSA_LOG_EVERY", 32);
+++        const uint32_t compact = qwen4exp_retrieval_param("LLAMA_QSA_COMPACT_ROWS", 1);
+++        if (compact > 1) {
+++            throw std::invalid_argument("LLAMA_QSA_COMPACT_ROWS must be 0 or 1");
+++        }
+++        hparams.qsa_compact_rows = compact != 0;
+++        const uint32_t split = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_LORA_SPLIT", 1);
+++        if (split > 1) {
+++            throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
+++        }
+++        hparams.moe_cache_lora_split = split != 0;
+ +        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
+ +        if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
+ +            throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
+@@ -924,7 +1279,26 @@
+      }
+      // the reference groups the visible tokens in cache order and always keeps the tail
+      hparams.indexer_kpool_row         = 2; // raw key | pooled key
+-@@ -1020,6 +1065,10 @@
++@@ -871,11 +927,13 @@
++         return res;
++     }
++ 
++-    // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
++-    // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
++-    // size, so the prompt-size reserve graph covers them all
++-    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
++-        return n_group*GGML_PAD(n_sel, 256);
+++    int64_t n_sel_rows(int64_t n_top, bool compact) const {
+++        if (!compact || n_group == 1) {
+++            return n_group*GGML_PAD(n_sel, 256);
+++        }
+++        // A group lists each picked pool once, plus a separate tail for each query.
+++        const int64_t pools = std::min(pool_idxs->ne[1], n_group*n_top);
+++        return GGML_PAD(pools*kpool + n_group*tail_idxs->ne[0], 256);
++     }
++ 
++     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
++@@ -1020,6 +1078,10 @@
+      return res;
+  }
+  
+@@ -935,7 +1309,7 @@
+  // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
+  // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
+  // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
+-@@ -1052,14 +1101,30 @@
++@@ -1052,14 +1114,30 @@
+      auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+  
+      // pool only the blocks this ubatch completes or regroups
+@@ -970,7 +1344,7 @@
+      }
+      pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+      pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+-@@ -1073,6 +1138,9 @@
++@@ -1073,6 +1151,9 @@
+      // the older pools come from the rows earlier ubatches wrote
+      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+@@ -980,7 +1354,7 @@
+      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+      cb(pooled, "indexer_k", il);
+  
+-@@ -1137,12 +1205,19 @@
++@@ -1137,12 +1218,19 @@
+      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+      // which is the lightning indexer with every head weight set to that scale
+      ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+@@ -1000,7 +1374,16 @@
+  
+      // flash attention requires an f16 mask
+      const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-@@ -1164,9 +1239,13 @@
++@@ -1154,7 +1242,7 @@
++         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
++ 
++         const int64_t n_group = inp_kpool->n_group;
++-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+++        const int64_t n_res   = inp_kpool->n_sel_rows(n_top_pool, hparams.qsa_compact_rows);
++ 
++         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
++                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
++@@ -1164,9 +1252,13 @@
+                  inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+          cb(sel, "indexer_sel", il);
+  
+@@ -1017,7 +1400,7 @@
+  
+          return sel;
+      }
+-@@ -1176,7 +1255,12 @@
++@@ -1176,7 +1268,12 @@
+  
+          ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+@@ -1031,7 +1414,7 @@
+          cb(sel, "indexer_sel", il);
+  
+          return sel;
+-@@ -1266,18 +1350,20 @@
++@@ -1266,18 +1363,20 @@
+  
+      const auto * mctx_cur = inp->mctx;
+  
+@@ -1060,7 +1443,7 @@
+  
+      ggml_tensor * cur = nullptr;
+      if (sel_rows) {
+-@@ -1294,7 +1380,7 @@
++@@ -1294,7 +1393,7 @@
+          q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+          cb(q, "q_qsa", il);
+  
+@@ -1069,7 +1452,7 @@
+          cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+      } else {
+          // the selection replaces the kq_mask: split it into the streams of the K view
+-@@ -1303,7 +1389,7 @@
++@@ -1303,7 +1402,7 @@
+          sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+          cb(sel, "kq_mask_qsa", il);
+  
+diff --git a/omen4/check.cmake b/omen4/check.cmake
+--- a/omen4/check.cmake
++++ b/omen4/check.cmake
+@@ -7,7 +7,7 @@
+     set(server_env "${server_env}$env:${key} = '${value}'\n" PARENT_SCOPE)
+ endfunction()
+ 
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS)
++foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS COMPACT_ROWS MOE_LORA_SPLIT)
+     if(NOT "${${key}}" MATCHES "^(ON|OFF|0|1)$")
+         message(FATAL_ERROR "${key} must be ON or OFF.")
+     endif()
+@@ -26,6 +26,8 @@
+     set(BLOCK_SIZE 0)
+     set(TOP_BLOCKS 0)
+     set(KV_HOT_ROWS 0)
++    set(COMPACT_ROWS 0)
++    set(MOE_LORA_SPLIT 0)
+     set(MOE_CACHE_MIB 0)
+     set(MOE_CPU_SHARE 0)
+     set(SPEC_TYPE none)
+@@ -39,6 +41,9 @@
+ endif()
+ if(BLOCK_SIZE GREATER 0)
+     message(STATUS "Experimental QSA retrieval: block=${BLOCK_SIZE} top=${TOP_BLOCKS} (0 uses model budget). Check recall on your documents.")
++endif()
++if(NOT QSA_LOG_EVERY MATCHES "^(0|[1-9][0-9]*)$" OR QSA_LOG_EVERY GREATER 4294967295)
++    message(FATAL_ERROR "QSA_LOG_EVERY must be an integer from 0 to 4294967295.")
+ endif()
+ if(NOT KV_HOT_ROWS MATCHES "^(0|[1-9][0-9]*)$" OR KV_HOT_ROWS GREATER 2147483647)
+     message(FATAL_ERROR "KV_HOT_ROWS must be zero or a positive multiple of 256 within int32 range.")
+@@ -95,6 +100,9 @@
+ omen_env(LLAMA_QSA_BLOCK_SIZE "${BLOCK_SIZE}")
+ omen_env(LLAMA_QSA_TOP_BLOCKS "${TOP_BLOCKS}")
+ omen_env(LLAMA_QSA_HOT_ROWS "${KV_HOT_ROWS}")
++omen_env(LLAMA_QSA_LOG_EVERY "${QSA_LOG_EVERY}")
++omen_env(LLAMA_QSA_COMPACT_ROWS "${COMPACT_ROWS}")
++omen_env(LLAMA_MOE_CACHE_LORA_SPLIT "${MOE_LORA_SPLIT}")
+ if("$ENV{GGML_CPU_DISABLE_FUSION}" STREQUAL "1")
+     message(WARNING "GGML_CPU_DISABLE_FUSION=1 overrides both CPU QSA switches.")
+ endif()
+@@ -148,7 +156,7 @@
+ file(MAKE_DIRECTORY "${results}")
+ message(STATUS "Local reports in ${results}")
+ set(config "")
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS DEPTH)
++foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS DEPTH)
+     string(APPEND config "${key}=${${key}}\n")
+ endforeach()
+ file(WRITE "${results}/settings.txt" "${config}")
+diff --git a/omen4/compare.cmake b/omen4/compare.cmake
+new file mode 100644
+--- /dev/null
++++ b/omen4/compare.cmake
+@@ -0,0 +1,106 @@
++cmake_minimum_required(VERSION 3.21)
++get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
++include("${CMAKE_CURRENT_LIST_DIR}/settings.cmake")
++omen_default(BIN_DIR "${root}/build-cuda/bin/Release")
++omen_default(CTX 510000)
++omen_default(LAYERS 99)
++omen_default(THREADS 4)
++omen_default(GENERATE 64)
++omen_default(PROFILES "previous;current;share0;short")
++set(exe "${BIN_DIR}/llama-completion")
++if(WIN32)
++    string(APPEND exe ".exe")
++endif()
++foreach(key IN ITEMS exe MODEL LORA)
++    if(NOT EXISTS "${${key}}" OR IS_DIRECTORY "${${key}}")
++        message(FATAL_ERROR "Missing ${key} file '${${key}}'. See omen4/README.md.")
++    endif()
++endforeach()
++if(NOT CTX MATCHES "^[1-9][0-9]*$" OR NOT GENERATE MATCHES "^[1-9][0-9]*$" OR GENERATE LESS 3)
++    message(FATAL_ERROR "Choose a positive CTX and at least 3 generated tokens.")
++endif()
++string(TIMESTAMP stamp "%Y%m%d-%H%M%S")
++string(RANDOM LENGTH 5 ALPHABET "0123456789" run_id)
++set(out "${root}/build-omen4-results/compare-${stamp}-${run_id}")
++file(MAKE_DIRECTORY "${out}")
++if(NOT DEFINED PROMPT)
++    set(PROMPT "${out}/prompt.txt")
++    foreach(i RANGE 1 260)
++        file(APPEND "${PROMPT}" "Record ${i} has a blue label and a green folder.\n")
++    endforeach()
++    file(APPEND "${PROMPT}" "Describe these records in detail.\n")
++elseif(NOT EXISTS "${PROMPT}")
++    message(FATAL_ERROR "Missing prompt file '${PROMPT}'.")
++endif()
++message(STATUS "Local logs and CSV in ${out}")
++file(WRITE "${out}/rates.csv" "profile,context,prompt_tokens,prefill_tps,decode_runs,decode_tps\n")
++unset(ENV{LLAMA_KV_ROWS_DISABLE})
++set(ENV{LLAMA_QSA_LOG_EVERY} "${QSA_LOG_EVERY}")
++set(ENV{LLAMA_QSA_INDEX_TYPE} same)
++set(ENV{LLAMA_QSA_BLOCK_SIZE} 0)
++set(ENV{LLAMA_QSA_TOP_BLOCKS} 0)
++foreach(key IN ITEMS GGML_CPU_QSA_DECODE GGML_CPU_QSA_BATCH LLAMA_QSA_POOL_FAST)
++    set(ENV{${key}} 1)
++endforeach()
++set(failed "")
++set(run 0)
++foreach(profile IN LISTS PROFILES)
++    math(EXPR run "${run} + 1")
++    if(NOT profile MATCHES "^(previous|current|share0|short|pascal_off|cache_off|tier|ub128|split_off|compact_off)$")
++        message(FATAL_ERROR "Unknown profile '${profile}'")
++    endif()
++    set(ctx "${CTX}")
++    set(share 0.4)
++    set(opts --moe-cache-fit)
++    if(MOE_CACHE_MIB GREATER 0)
++        list(APPEND opts --moe-cache-mib "${MOE_CACHE_MIB}")
++    endif()
++    set(ENV{LLAMA_QSA_HOT_ROWS} 0)
++    set(ENV{LLAMA_QSA_COMPACT_ROWS} 1)
++    set(ENV{LLAMA_MOE_CACHE_LORA_SPLIT} 1)
++    set(ENV{GGML_CUDA_QSA_PASCAL} 1)
++    if(profile STREQUAL previous OR profile STREQUAL compact_off)
++        set(ENV{LLAMA_QSA_COMPACT_ROWS} 0)
++    endif()
++    if(profile STREQUAL previous OR profile STREQUAL split_off)
++        set(ENV{LLAMA_MOE_CACHE_LORA_SPLIT} 0)
++    endif()
++    if(profile STREQUAL short)
++        set(ctx 32768)
++    elseif(profile STREQUAL tier)
++        set(ENV{LLAMA_QSA_HOT_ROWS} 8192)
++    elseif(profile STREQUAL pascal_off)
++        set(ENV{GGML_CUDA_QSA_PASCAL} 0)
++    elseif(profile STREQUAL share0)
++        set(share 0)
++    elseif(profile STREQUAL cache_off)
++        set(opts --moe-cache-mib 0)
++        set(share 0)
++    elseif(profile STREQUAL ub128)
++        list(APPEND opts -b 512 -ub 128)
++    endif()
++    message(STATUS "${profile} ctx=${ctx} cpu_share=${share} hot=$ENV{LLAMA_QSA_HOT_ROWS}")
++    set(log "${out}/${run}-${profile}.log")
++    execute_process(COMMAND "${exe}" -m "${MODEL}" --lora "${LORA}" -ctk q4_0 -ctv q4_0
++        -fa on -t "${THREADS}" -c "${ctx}" -ngl "${LAYERS}" -ot ".ffn_.*_exps.=CPU"
++        ${opts} --moe-cache-cpu-share "${share}" --samplers "top_k;top_p;min_p;temperature;dry;typ_p;xtc"
++        -no-cnv --ignore-eos --no-display-prompt --simple-io --seed 987 -f "${PROMPT}" -n "${GENERATE}" -lv 4 --log-colors off
++        RESULT_VARIABLE rc OUTPUT_QUIET ERROR_FILE "${log}")
++    file(READ "${log}" text)
++    string(REGEX MATCH "prompt eval time =[^\n]*/ +([0-9]+) tokens[^\n]*, +([0-9.]+) tokens per second" pp "${text}")
++    set(prompt_n "${CMAKE_MATCH_1}")
++    set(prompt_rate "${CMAKE_MATCH_2}")
++    string(REGEX MATCH " eval time =[^\n]*/ +([0-9]+) runs[^\n]*, +([0-9.]+) tokens per second" tg "${text}")
++    set(decode_n "${CMAKE_MATCH_1}")
++    set(decode_rate "${CMAKE_MATCH_2}")
++    if(NOT rc STREQUAL "0" OR NOT pp OR NOT tg)
++        list(APPEND failed "${profile}")
++        message(WARNING "${profile} failed or has incomplete timings. See ${log}")
++        continue()
++    endif()
++    file(APPEND "${out}/rates.csv" "${profile},${ctx},${prompt_n},${prompt_rate},${decode_n},${decode_rate}\n")
++    message(STATUS "${profile} prefill=${prompt_rate} t/s (${prompt_n} tokens) decode=${decode_rate} t/s (${decode_n} runs)")
++endforeach()
++if(failed)
++    message(FATAL_ERROR "Incomplete profiles ${failed}. Successful runs are saved in ${out}/rates.csv.")
++endif()
+diff --git a/omen4/settings.cmake b/omen4/settings.cmake
+--- a/omen4/settings.cmake
++++ b/omen4/settings.cmake
+@@ -17,6 +17,10 @@
+ omen_default(TOP_BLOCKS     0)
+ # Hot K/V rows per GPU QSA layer. Zero keeps the normal cache placement.
+ omen_default(KV_HOT_ROWS    0)
++# Log every N microbatches. Zero disables runtime samples.
++omen_default(QSA_LOG_EVERY  32)
++omen_default(COMPACT_ROWS   ON)
++omen_default(MOE_LORA_SPLIT ON)
+ omen_default(BATCH          128)
+ omen_default(UBATCH         32)
+ omen_default(CPU_MOE_LAYERS 40)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -653,6 +654,19 @@
+ 
+         sched_reserve();
+ 
++        if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
++            const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
++            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d\n",
++                    llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
++                    rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
++                    cparams.moe_cache_cpu_share, (int) hparams.moe_cache_lora_split);
++            if (!hparams.indexer_kpool) {
++                LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
++            }
++        } else if (!model.no_alloc() && (getenv("LLAMA_QSA_LOG_EVERY") || getenv("LLAMA_QSA_HOT_ROWS") || getenv("LLAMA_QSA_BLOCK_SIZE"))) {
++            LLAMA_LOG_INFO("QSA inactive: arch=%s, these settings apply only to qwen4exp\n", llm_arch_name(model.arch));
++        }
++
+         if (!cparams.flash_attn) {
+             if (ggml_is_quantized(params.type_v)) {
+                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
+@@ -1234,6 +1248,14 @@
+ 
+     n_queued_tokens = 0;
+     t_compute_start_us = 0;
++
++    if (qsa_log_pending) {
++        static_cast<const llama_memory_hybrid_idx *>(memory.get())->log_hot_stats();
++        if (moe_cache) {
++            moe_cache->log_live_stats();
++        }
++        qsa_log_pending = false;
++    }
+ }
+ 
+ const llama_model & llama_context::get_model() const {
+@@ -2081,6 +2103,19 @@
+         }
+     }
+ 
++    if (model.arch == LLM_ARCH_QWEN4EXP && !loras->empty()) {
++        size_t routed = 0, adapted = 0;
++        for (const auto & l : model.layers) {
++            if (l.ffn_down_exps) {
++                ++routed;
++                const llama_moe_cache_layer layer = { -1, l.ffn_up_exps, l.ffn_gate_exps, l.ffn_down_exps, l.ffn_gate_up_exps, false, false };
++                adapted += layer.has_lora(*loras);
++            }
++        }
++        LLAMA_LOG_INFO("MoE LoRA: adapters=%zu routed_layers_modified=%zu/%zu split_blocked_by_lora=%zu cache=%s\n",
++                loras->size(), adapted, routed, model.hparams.moe_cache_lora_split ? adapted : routed, moe_cache ? "on" : "off");
++    }
++
+     sched_need_reserve = true;
+ }
+ 
+@@ -2200,6 +2235,18 @@
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+         return nullptr;
++    }
++
++    const uint32_t every = model.hparams.qsa_log_every;
++    if (every && mctx && model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool) {
++        const bool single = ubatch.n_tokens == 1;
++        if (qsa_log_countdown == 0 || qsa_log_single != single) {
++            static_cast<const llama_memory_hybrid_idx_context *>(mctx)->log_qsa(ubatch, sched.get(), res->get_gf());
++            qsa_log_single = single;
++            qsa_log_pending = true;
++            qsa_log_countdown = every;
++        }
++        --qsa_log_countdown;
+     }
+ 
+     ret = GGML_STATUS_SUCCESS;
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -370,6 +370,10 @@
+     llama_memory_ptr memory;
+     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
+     llama_moe_cache_ptr moe_cache;
++
++    uint32_t qsa_log_countdown = 0;
++    bool qsa_log_single = false;
++    bool qsa_log_pending = false;
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -370,6 +370,9 @@
+     bool     indexer_kpool_by_order = false;
+     bool     indexer_kpool_pin_edges = false;
+     uint32_t qsa_hot_rows = 0;
++    uint32_t qsa_log_every = 0;
++    bool qsa_compact_rows = false;
++    bool moe_cache_lora_split = false;
+     // MSA
+     uint32_t indexer_block_size  = 0;
+     uint32_t indexer_local_blocks = 0;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -605,6 +605,28 @@
+ 
+ }
+ 
++void llama_memory_hybrid_idx::log_hot_stats() const {
++    if (hot.empty()) {
++        return;
++    }
++    uint64_t hits = 0, misses = 0, evictions = 0, copied = 0, reused = 0;
++    for (const auto & entry : hot) {
++        const auto & layer = *entry.second;
++        const size_t bytes = layer.k->nb[2] + layer.v->nb[2];
++        hits += layer.hits;
++        misses += layer.misses;
++        evictions += layer.evictions;
++        copied += layer.misses*bytes;
++        reused += layer.hits*bytes;
++    }
++    if (hits + misses) {
++        LLAMA_LOG_INFO("QSA hot total: hits=%" PRIu64 " misses=%" PRIu64 " hit=%.2f%% evictions=%" PRIu64 " copied_bytes=%" PRIu64 " reused_bytes=%" PRIu64 "\n",
++                hits, misses, 100.0*hits/(hits + misses), evictions, copied, reused);
++    } else {
++        LLAMA_LOG_INFO("QSA hot total: no hot row lookups yet\n");
++    }
++}
++
+ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+     for (auto & [il, layer] : hot) {
+         if (!hot_bufs.no_alloc) {
+@@ -890,6 +912,59 @@
+     return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+ }
+ 
++void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const {
++    if (!kpool_track() || !mem->get_kpool_by_order()) {
++        return;
++    }
++    const uint32_t i = ubatch.n_tokens - 1;
++    const auto & sinfo = sinfos_kpool[i_cur];
++    const auto & sq = mem->kpool_layout_get().seqs[ubatch.seq_id[i][0]];
++    const int64_t rank = kpool_rank(sq.cells, ubatch.pos[i], sinfo.idxs[i / sinfo.size()][i % sinfo.size()]);
++    if (rank < 0) {
++        return;
++    }
++    const uint32_t visible = (uint32_t) (rank + 1);
++    const uint32_t block = mem->get_kpool();
++    const uint32_t pools = std::min(visible/block, mem->hparams_idx.indexer_top_k/block);
++    const uint32_t selected = pools*block + visible%block;
++
++    struct placement {
++        int gpu = 0, total = 0;
++    } fa, rows, index, moe;
++    int64_t list_slots = 0;
++    for (int j = 0; j < ggml_graph_n_nodes(gf); ++j) {
++        auto * node = ggml_graph_node(gf, j);
++        if (node->op != GGML_OP_FLASH_ATTN_EXT && node->op != GGML_OP_LIGHTNING_INDEXER && node->op != GGML_OP_MUL_MAT_ID) {
++            continue;
++        }
++        auto * backend = ggml_backend_sched_get_tensor_backend(sched, node);
++        const bool gpu = backend && ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
++        auto count = [gpu](placement & p) { p.gpu += gpu; ++p.total; };
++        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
++            count(fa);
++            if (node->src[5]) {
++                count(rows);
++                list_slots = std::max(list_slots, ggml_nelements(node->src[5]));
++            }
++        } else if (node->op == GGML_OP_LIGHTNING_INDEXER) {
++            count(index);
++        } else {
++            count(moe);
++        }
++    }
++    if (index.total == 0) {
++        return;
++    }
++    const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
++    const int64_t bound = std::min<int64_t>(list_slots, mem->get_mem_attn()->get_size());
++    const char * hot = !mem->hparams_idx.qsa_hot_rows ? "off" : !capacity ? "unavailable" :
++            !rows.total ? "no_row_list" : bound > capacity ? "cpu_over_capacity" : "fits";
++    LLAMA_LOG_INFO("QSA sample: ubatch=%u seq=%d last_visible=%u blocks=%u/%u tail=%u logical_selected=%u skipped=%.2f%% "
++            "gpu_nodes/total: FA=%d/%d rows=%d/%d index=%d/%d MM_ID=%d/%d list_slots=%" PRId64 " hot=%s bound=%" PRId64 " capacity=%" PRId64 "\n",
++            ubatch.n_tokens, ubatch.seq_id[i][0], visible, pools, visible/block, visible%block, selected, 100.0*(visible - selected)/visible,
++            fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity);
++}
++
+ ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
+         ggml_tensor * k_write, ggml_tensor * v_write, ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const {
+     const auto it = mem->hot.find(il);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -85,6 +85,7 @@
+     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+     bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
++    void log_hot_stats() const;
+ 
+     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+@@ -211,6 +212,8 @@
+ 
+     // nullptr with no indexer
+     const llama_kv_cache_context * get_idx() const;
++
++    void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
+ 
+     ggml_backend_t prepare_qsa(const llm_graph_context & g, int32_t il, ggml_tensor * k_write, ggml_tensor * v_write,
+             ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2180,6 +2180,18 @@
+         g.dev.dev_newer = true;
+     }
+ 
++    static std::array<int64_t, 2> add_device_stats(stats & st, const group & g) {
++        std::array<int64_t, 2> counts;
++        ggml_backend_tensor_get(g.dev.clock, counts.data(), g.lru.clock.size()*sizeof(int64_t), sizeof(counts));
++        const size_t copied = counts[1] - g.dev.counts[1];
++        st.hits   += counts[0] - g.dev.counts[0];
++        st.misses += copied;
++        for (const ggml_tensor * t : g.ref) {
++            st.bytes += copied*t->nb[2];
++        }
++        return counts;
++    }
++
+     // copy the state of the cache of group g from the device to the host, if the device changed it
+     void download(group & g) {
+         if (!g.dev.dev_newer) {
+@@ -2191,13 +2203,11 @@
+ 
+         std::vector<int32_t> map(ggml_nelements(g.dev.map));
+         std::vector<int32_t> lists(ggml_nelements(g.dev.lru));
+-        int64_t counts[2];
+         ggml_backend_tensor_get(g.dev.map,      map.data(),          0, ggml_nbytes(g.dev.map));
+         ggml_backend_tensor_get(g.dev.lru,      lists.data(),        0, ggml_nbytes(g.dev.lru));
+         ggml_backend_tensor_get(g.dev.crf,      lru.crf.data(),      0, ggml_nbytes(g.dev.crf));
+         ggml_backend_tensor_get(g.dev.last_use, lru.last_use.data(), 0, ggml_nbytes(g.dev.last_use));
+         ggml_backend_tensor_get(g.dev.clock,    lru.clock.data(),    0, lru.clock.size()*sizeof(int64_t));
+-        ggml_backend_tensor_get(g.dev.clock,    counts,              lru.clock.size()*sizeof(int64_t), sizeof(counts));
+ 
+         for (int32_t il : g.layers) {
+             for (int32_t e = 0; e < lru.n_expert; ++e) {
+@@ -2228,19 +2238,10 @@
+         }
+ 
+         // the lookups within the graph are of small ubatches
+-        size_t expert_bytes = 0;
+-        for (const ggml_tensor * t : g.ref) {
+-            expert_bytes += t->nb[2];
+-        }
+-        stats_small.hits   += counts[0] - g.dev.counts[0];
+-        stats_small.misses += counts[1] - g.dev.counts[1];
+-        stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
+-
+-        // the device counts the misses that it copied, the host part the others
++        const auto counts = add_device_stats(stats_small, g);
+         const size_t n_cpu = hp.n_cpu.exchange(0);
+         stats_small.misses += n_cpu;
+         stats_small.cpu    += n_cpu;
+-
+         g.dev.counts[0] = counts[0];
+         g.dev.counts[1] = counts[1];
+         g.dev.dev_newer = false;
+@@ -2996,6 +2997,28 @@
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+ 
++// Read just the two counters after the scheduler has synchronized. Keep the device's LRU state in place.
++void llama_moe_cache::log_live_stats() const {
++    impl::stats st = pimpl->stats_small;
++    const size_t n_cpu = pimpl->hp.n_cpu.load();
++    for (const auto & g : pimpl->groups) {
++        if (g.dev.dev_newer) {
++            impl::add_device_stats(st, g);
++        }
++    }
++    st.hits   += pimpl->stats_large.hits;
++    st.misses += pimpl->stats_large.misses + n_cpu;
++    st.cpu    += pimpl->stats_large.cpu + n_cpu;
++    st.bytes  += pimpl->stats_large.bytes;
++    const size_t n = st.hits + st.misses;
++    if (n) {
++        LLAMA_LOG_INFO("MoE cache total: hits=%zu misses=%zu hit=%.2f%% cpu_misses=%zu uploaded=%.2f MiB\n",
++                st.hits, st.misses, 100.0*st.hits/n, st.cpu, st.bytes/1048576.0);
++    } else {
++        LLAMA_LOG_INFO("MoE cache total: no cached lookups yet\n");
++    }
++}
++
+ bool llama_moe_cache::required(const llama_model & model) {
+     for (const auto & layer : model.layers) {
+         const auto experts = llama_moe_cache_layer_experts(layer);
+@@ -3033,6 +3056,17 @@
+     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+ }
+ 
++bool llama_moe_cache_layer::has_lora(const llama_adapter_loras & adapters) const {
++    for (const auto & adapter : adapters) {
++        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
++            if (w && adapter.first->get_weight(w)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+     const int32_t il = layer.il;
+     ggml_context * ctx0 = g.ctx0;
+@@ -3058,8 +3092,9 @@
+         g.res->add_input(std::move(input));
+     }
+ 
+-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
+-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
++    // An adapter on a routed projection would apply the same delta in both paths.
++    const bool split_ok = g.loras->empty() || (g.hparams.moe_cache_lora_split && !layer.has_lora(*g.loras));
++    bool cpu_part = !layer.weight_before_ffn && split_ok;
+     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+     }
+@@ -3134,7 +3169,7 @@
+         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
+         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
+         // and a LoRA adds its delta for all the selected experts
+-        const bool two_pass = !layer.biases && g.loras->empty();
++        const bool two_pass = !layer.biases && split_ok;
+ 
+         llama_moe_cache_lookup res;
+         res.il    = il;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ggml-backend.h"
++#include "llama-adapter.h"
+ 
+ #include <map>
+ #include <memory>
+@@ -19,6 +20,8 @@
+     ggml_tensor * gate_up_exps;
+     bool          weight_before_ffn; // the router weights scale the expert input
+     bool          biases;            // the gate or up projection of the experts has a bias
++
++    bool has_lora(const llama_adapter_loras & adapters) const;
+ };
+ 
+ // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
+@@ -60,6 +63,8 @@
+ 
+     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+     static bool required(const llama_model & model);
++
++    void log_live_stats() const;
+ 
+     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
+     // for borrowed layers, the banks of the graph being built, nullptr if it has none
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -26,10 +26,10 @@
+     }
+ }
+ 
+-static uint32_t qwen4exp_retrieval_param(const char * name) {
++static uint32_t qwen4exp_retrieval_param(const char * name, uint32_t fallback = 0) {
+     const char * value = std::getenv(name);
+     if (!value) {
+-        return 0;
++        return fallback;
+     }
+     const char * end = value + std::strlen(value);
+     uint32_t n = 0;
+@@ -95,6 +95,17 @@
+                                         hparams.indexer_kpool, hparams.indexer_top_k));
+     }
+     if (arch == LLM_ARCH_QWEN4EXP) {
++        hparams.qsa_log_every = qwen4exp_retrieval_param("LLAMA_QSA_LOG_EVERY", 32);
++        const uint32_t compact = qwen4exp_retrieval_param("LLAMA_QSA_COMPACT_ROWS", 1);
++        if (compact > 1) {
++            throw std::invalid_argument("LLAMA_QSA_COMPACT_ROWS must be 0 or 1");
++        }
++        hparams.qsa_compact_rows = compact != 0;
++        const uint32_t split = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_LORA_SPLIT", 1);
++        if (split > 1) {
++            throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
++        }
++        hparams.moe_cache_lora_split = split != 0;
+         hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
+         if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
+             throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
+@@ -916,11 +927,13 @@
+         return res;
+     }
+ 
+-    // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
+-    // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
+-    // size, so the prompt-size reserve graph covers them all
+-    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
+-        return n_group*GGML_PAD(n_sel, 256);
++    int64_t n_sel_rows(int64_t n_top, bool compact) const {
++        if (!compact || n_group == 1) {
++            return n_group*GGML_PAD(n_sel, 256);
++        }
++        // A group lists each picked pool once, plus a separate tail for each query.
++        const int64_t pools = std::min(pool_idxs->ne[1], n_group*n_top);
++        return GGML_PAD(pools*kpool + n_group*tail_idxs->ne[0], 256);
+     }
+ 
+     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+@@ -1229,7 +1242,7 @@
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+ 
+         const int64_t n_group = inp_kpool->n_group;
+-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
++        const int64_t n_res   = inp_kpool->n_sel_rows(n_top_pool, hparams.qsa_compact_rows);
+ 
+         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]

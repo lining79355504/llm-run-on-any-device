@@ -1,0 +1,6 @@
+slots_per_layer,prefill_batches,v6_tier_batches,v6_cpu_fallback_batches,estimated_fit_by_unique_batch,estimated_fit_by_unique_8_query_groups,decode_queries,decode_hits,decode_misses,decode_hit_pct,decode_copied_bytes,decode_KiB_per_query,all_logits_match
+4096,1024,23,1001,128,129,256,94308,430364,17.97,123944832,472.81,yes
+8192,1024,55,969,256,310,256,173453,351219,33.06,101151072,385.86,yes
+16384,1024,119,905,544,1024,256,312426,212246,59.55,61126848,233.18,yes
+32768,1024,247,777,1024,1024,256,499518,25154,95.21,7244352,27.64,yes
+66560,1024,1024,0,1024,1024,256,524414,258,99.95,74304,0.28,yes

@@ -1,5 +1,9 @@
 # llama.cpp
 
+**暗影精灵 4 · Qwen4 V7**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [分级缓存测试数据](omen4/kvmem-v7.csv)
+
+本分支支持 Qwen4Exp 的 CPU/GPU 分级 KV、分段注意力和实验性 CUDA 打包上传。首次使用建议先走中文指南里的本机配置，再用同一段长文本对照测试。GTX 1050 Ti 的实际吞吐量仍需实机验证。
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

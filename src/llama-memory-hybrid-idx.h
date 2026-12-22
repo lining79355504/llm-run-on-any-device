@@ -85,6 +85,7 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
     bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
+    void log_hot_stats() const;
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -211,6 +212,12 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
+
+    static constexpr uint32_t max_qsa_chunks = 32;
+    uint32_t qsa_prompt_group() const;
+    int64_t qsa_chunk_groups(int32_t il, const ggml_tensor * rows) const;
 
     ggml_backend_t prepare_qsa(const llm_graph_context & g, int32_t il, ggml_tensor * k_write, ggml_tensor * v_write,
             ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const;
