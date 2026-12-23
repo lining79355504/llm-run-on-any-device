@@ -390,6 +390,9 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 
+llama_build_and_test(test-kv-tier.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-tier.cpp LABEL behavior LINK ggml Threads::Threads)
+target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

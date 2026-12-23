@@ -1266,6 +1266,8 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        size_t extra_host = 0;
+        uint32_t layers = 0;
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
     };
@@ -1290,6 +1292,7 @@ void common_moe_cache_fit(common_params & params) {
                 cparams.n_ctx = n_ctx_fit;
                 m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
             }
+            m.layers = n_gpu_layers + n_skip + 1;
             m.dft_own.assign(m.devs.size(), 0);
 
             // a draft model or an MTP context uses the same devices
@@ -1311,6 +1314,11 @@ void common_moe_cache_fit(common_params & params) {
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
                     m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
+                const auto & draft = mem_dft.back();
+                m.extra_host = (has_draft ? draft.model - draft.model_lazy : 0) + draft.context + draft.compute;
+                if (shared) {
+                    m.extra_host -= std::min(draft.compute, m.mem.back().compute);
+                }
                 for (size_t j = 0; j < devs_dft.size(); j++) {
                     for (size_t i = 0; i < m.devs.size(); i++) {
                         if (devs_dft[j] == m.devs[i]) {
@@ -1333,8 +1341,9 @@ void common_moe_cache_fit(common_params & params) {
         return true;
     };
 
-    auto margin = [&](size_t i) {
-        return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+    auto margin = [&](const measurement & m, size_t i) {
+        const size_t target = params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+        return (int64_t) (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_GPU ? m.mem.back().budget.device_margin(target) : target);
     };
     auto used = [](const common_device_memory_data & d) {
         return (int64_t) (d.model + d.context + d.compute);
@@ -1357,7 +1366,7 @@ void common_moe_cache_fit(common_params & params) {
     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
         const auto & host = m.mem.back();
         const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
+        return llama_memory_budget::device_room(m.mem[i].free, used(m.mem[i]), margin(m, i), shared, dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
     auto room = [&](const measurement & m, bool dft_own = false) {
@@ -1391,8 +1400,26 @@ void common_moe_cache_fit(common_params & params) {
 
     auto & tbo = params.tensor_buft_overrides;
     const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
-    const size_t size_user      = params.moe_cache_size;
 
+    // Measure placement first. Qwen4Exp can fit host weights but never caches routed experts.
+    measurement m;
+    const size_t requested = params.moe_cache_size;
+    params.moe_cache_size = 0;
+    const bool measured = measure(m);
+    params.moe_cache_size = requested;
+    if (!measured) {
+        return;
+    }
+    const bool cache_supported = m.mem.back().moe_cache_supported;
+    if (!cache_supported) {
+        if (params.moe_cache_size || params.moe_cache_cpu_share) {
+            LOG_WRN("Qwen4Exp uses routed experts directly. Ignoring --moe-cache-mib and --moe-cache-cpu-share.\n");
+        }
+        params.moe_cache_size = 0;
+        params.moe_cache_cpu_share = 0.0f;
+    }
+
+    const size_t size_user = params.moe_cache_size;
     // the params as given, if no cache can be set up
     const int32_t         n_ubatch_user  = params.n_ubatch;
     const int32_t         n_batch_user   = params.n_batch;
@@ -1412,14 +1439,6 @@ void common_moe_cache_fit(common_params & params) {
         params.cpuparams_batch.n_threads = threads_user[1];
     };
 
-    // without the cache first: what the model needs as it is
-    measurement m;
-    params.moe_cache_size = 0;
-    const bool measured = measure(m);
-    params.moe_cache_size = size_user;
-    if (!measured) {
-        return;
-    }
     if (m.devs.empty() || m.n_expert == 0) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
         return;
@@ -1432,7 +1451,7 @@ void common_moe_cache_fit(common_params & params) {
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+            fits      = fits && room_dev(m, i) + llama_memory_budget::device_guard >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
@@ -1450,12 +1469,41 @@ void common_moe_cache_fit(common_params & params) {
         params.moe_cache_size = 0;
         const bool ok = measure(m);
         params.moe_cache_size = size_user;
-        if (!ok || (room(m) <= 0 && size_user == 0)) {
+        if (!ok || (cache_supported && room(m) <= 0 && size_user == 0)) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
         }
         line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
+    }
+    // Regular --fit cannot change an explicit -ngl with tensor overrides. Measure the
+    // remaining layers with the same overrides, KV capacity, draft and compute buffers.
+    if (!cache_supported && params.fit_params && m.mem.back().budget.enabled && params.n_gpu_layers != 0 &&
+            !fits(m) && m.devs.size() == 1 && ggml_backend_dev_type(m.devs.front()) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(m.devs.front())), "CUDA") == 0) {
+        const int requested_layers = params.n_gpu_layers;
+        const int max_layers = requested_layers < 0 ? (int) m.layers : std::min(requested_layers, (int) m.layers);
+        int low = 0;
+        int high = max_layers - 1;
+        int best = -1;
+        while (low <= high) {
+            params.n_gpu_layers = low + (high - low)/2;
+            measurement trial;
+            if (measure(trial) && (fits(trial) || params.n_gpu_layers == 0)) {
+                best = params.n_gpu_layers;
+                m = std::move(trial);
+                low = best + 1;
+            } else {
+                high = params.n_gpu_layers - 1;
+            }
+        }
+        params.n_gpu_layers = best >= 0 ? best : requested_layers;
+        if (best < 0) {
+            LOG_WRN("Memory budget: could not measure a CUDA fallback, keeping -ngl %d\n", requested_layers);
+        } else {
+            LOG_INF("Memory budget: pool=VRAM stage=placement requested_ngl=%d effective_ngl=%d host_weights_mib=%.1f\n",
+                    requested_layers, best, host_weights(m)/double(MiB));
+        }
     }
     const int64_t host_model   = host_weights(m);
     const int64_t host_experts = placement_user ? host_model : host_model - host_before;
@@ -1503,7 +1551,7 @@ void common_moe_cache_fit(common_params & params) {
         return res;
     };
     int64_t lent = -1; // not measured
-    const bool    ubatch_fit = !keep.n_ubatch && params.n_ubatch == n_ubatch_default;
+    const bool    ubatch_fit = cache_supported && !keep.n_ubatch && params.n_ubatch == n_ubatch_default;
     const int32_t b_base     = params.n_batch;
     if (ubatch_fit) {
         const int32_t ub_base   = params.n_ubatch;
@@ -1549,73 +1597,10 @@ void common_moe_cache_fit(common_params & params) {
         lent = measure_lent(m);
     }
 
-    // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
-    bool cuda = true;
-    bool igpu = false;
-    for (ggml_backend_dev_t dev : m.devs) {
-        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
-        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
-    }
-    const int64_t ram_avail = (int64_t) llama_get_memory_available();
-    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
-    std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
-    if (!keep.load_mode) {
-        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
-            // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
-            params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
-            line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
-                llama_load_mode_name(params.load_mode), host_model/MiB, ram_avail/MiB);
-        } else {
-            line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
-                !cuda ? "pinned host experts only help the CUDA backend" :
-                params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
-        }
-    }
-    const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
-        params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
-
-    // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
-    // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
-    // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
-    // the compute buffers that are lent to the cache hold experts during generation too
-    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
-    const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
-    std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
-    bool tune_hint = false;
-    if (!keep.cpu_share) {
-        // not on an integrated GPU: the device copies the misses within the RAM, faster than the CPU computes them
-        // not with host experts that the RAM cannot hold: the CPU would read them from the file
-        tune_hint  = !igpu && cached < 0.5 && (pinned || (ram_avail > 0 && ram_need <= ram_avail));
-        line_share = string_format("%.2f (not measured on this machine)", (double) params.moe_cache_cpu_share);
-    }
-
-    // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
-    // decode runs on --threads; --threads-batch only matters for ubatches of 2 to 8 tokens
-    const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency();
-    std::string line_threads = string_format("%d, batch %d (not changed)", params.cpuparams.n_threads, params.cpuparams_batch.n_threads);
-    if (params.moe_cache_cpu_share > 0.0f && pinned && m.devs.size() == 1 && n_cpu > 2) {
-        const int32_t limit = n_cpu - 2;
-        if (params.cpuparams.n_threads > limit && keep.threads) {
-            line_threads = string_format("%d, batch %d (kept as given, fewer than 2 of %d CPUs are free for a CPU share within the graph)",
-                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, n_cpu);
-        } else {
-            bool changed = false;
-            if (params.cpuparams.n_threads > limit) {
-                params.cpuparams.n_threads = limit;
-                changed = true;
-            }
-            if (!keep.threads_batch && params.cpuparams_batch.n_threads > limit) {
-                params.cpuparams_batch.n_threads = limit;
-                changed = true;
-            }
-            line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
-                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
-        }
-    }
-
+    const int64_t size_first = !cache_supported ? 0 : size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
     // cache size: what the devices have left, checked with the cache in place
     std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
-    if (size_user == 0) {
+    if (cache_supported && size_user == 0) {
         // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
         int64_t size = size_first;
         bool    ok   = false;
@@ -1654,9 +1639,143 @@ void common_moe_cache_fit(common_params & params) {
         if (m.devs.size() == 1) {
             const auto & d = m.mem[0];
             line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(m, 0)/MiB, host_model/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
+        }
+    }
+
+    const auto & budget = m.mem.back().budget;
+    bool measured_cache = true;
+    if (cache_supported && budget.enabled && size_user) {
+        // A fixed cache can still change the graph and its host workspace.
+        measurement fixed;
+        if (measure(fixed)) {
+            m_cache = std::move(fixed);
+        } else {
+            measured_cache = false;
+            LOG_WRN("Memory budget: cannot measure the requested MoE cache, keeping the original load mode\n");
+        }
+    }
+    const auto & final_fit = budget.enabled ? m_cache : m;
+    size_t pending_host = budget.enabled ? final_fit.extra_host : 0;
+    if (budget.enabled) {
+        for (size_t i = 0; i < final_fit.devs.size(); ++i) {
+            const auto & d = final_fit.mem[i];
+            const auto dev = final_fit.devs[i];
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                pending_host += used(d);
+                continue;
+            }
+            const int64_t left = room_dev(final_fit, i);
+            const size_t cache = budget.remaining(d.context, m.mem[i].context);
+            LOG_INF("Memory budget: pool=VRAM stage=fit device=%s free_mib=%.1f weights_mib=%.1f context_mib=%.1f cache_delta_mib=%.1f compute_mib=%.1f reserve_mib=%.1f slack_mib=%.1f\n",
+                    ggml_backend_dev_name(dev), d.free/double(MiB), d.model/double(MiB), d.context/double(MiB), cache/double(MiB),
+                    d.compute/double(MiB), margin(final_fit, i)/double(MiB), left/double(MiB));
+            if (left < 0) {
+                LOG_WRN("Memory budget: %s exceeds its VRAM target including the 64 MiB guard\n", ggml_backend_dev_name(dev));
+            }
+        }
+    }
+
+    // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
+    bool cuda = true;
+    bool igpu = false;
+    bool host_buffers = true;
+    for (ggml_backend_dev_t dev : m.devs) {
+        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        if (cuda) {
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(dev, &props);
+            host_buffers = host_buffers && props.caps.host_buffer;
+        }
+    }
+    const int64_t ram_avail = (int64_t) llama_get_memory_available();
+    const auto & host = final_fit.mem.back();
+    const size_t compute = host.compute + pending_host;
+    const int64_t ram_need = host_model + (int64_t) (host.context + compute);
+    const auto plan = budget.plan_host(host_model, host.context, compute, host.context_spillable, host.pin_reserve, has_draft || spec_mtp);
+    const int64_t spillable = (int64_t) plan.spillable;
+    const int64_t reserve = (int64_t) plan.reserve;
+    const int64_t pin_need = (int64_t) plan.required;
+    // The main context already exists at registration time. Its compute buffers and any draft do not.
+    params.moe_fit_host_compute = budget.enabled ? compute + (has_draft || spec_mtp ? host.context_spillable : 0) : 0;
+    const bool can_pin = cuda && host_buffers && !params.no_host && (cache_supported || params.n_gpu_layers != 0);
+    if (budget.enabled) {
+        LOG_INF("Memory budget: pool=RAM stage=fit free_mib=%.1f weights_mib=%.1f resident_estimate_mib=%.1f compute_mib=%.1f extra_mib=%.1f reserve_mib=%.1f pin_max_mib=%u slack_mib=%.1f\n",
+                ram_avail/double(MiB), host_model/double(MiB), (host.context - spillable)/double(MiB), host.compute/double(MiB),
+                pending_host/double(MiB), reserve/double(MiB), budget.moe_pin_max_mib, (ram_avail - pin_need)/double(MiB));
+    }
+    if (cuda) {
+        LOG_INF("%s: MoE pin fit: weights_mib=%" PRId64 " context_mib=%zu compute_mib=%zu spillable_kv_mib=%" PRId64
+                " reserve_mib=%" PRId64 " required_mib=%" PRId64 " available_mib=%" PRId64 " host_buffers=%d explicit_mode=%d\n",
+                __func__, host_model/MiB, host.context/size_t(MiB), host.compute/size_t(MiB), spillable/MiB, reserve/MiB,
+                (pin_need + MiB - 1)/MiB, ram_avail/MiB, (int) host_buffers, (int) keep.load_mode);
+    }
+    std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
+    if (!keep.load_mode) {
+        if (can_pin && measured_cache && budget.allow_direct(host_model, plan.required, ram_avail)) {
+            // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
+            params.load_mode = 2*ram_need + reserve <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
+            const int64_t pin_bytes = budget.gpu_pin_explicit ? std::min(host_model, (int64_t) budget.bytes(budget.moe_pin_max_mib)) : host_model;
+            line_load = string_format("%s (requesting pinned memory for up to %" PRId64 " MiB of host weights, %" PRId64 " MiB of RAM available)",
+                llama_load_mode_name(params.load_mode), pin_bytes/MiB, ram_avail/MiB);
+        } else {
+            line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
+                !cuda ? "pinned host experts only help the CUDA backend" :
+                !cache_supported && params.n_gpu_layers == 0 ? "no GPU layers" :
+                params.no_host ? "--no-host" : !host_buffers ? "CUDA host buffers disabled" :
+                !measured_cache ? "cache measurement failed" : !ram_avail ? "available RAM unknown" :
+                budget.gpu_pin_explicit && !budget.moe_pin_max_mib ? "LLAMA_GPU_PINNED_MIB=0" :
+                budget.enabled && !budget.gpu_pin_explicit && (size_t) host_model > budget.bytes(budget.moe_pin_max_mib) ? "host weights exceed LLAMA_MOE_PIN_MAX_MIB" :
+                "host weights, context, compute and reserve exceed available RAM");
+        }
+    }
+    if (!cache_supported) {
+        params.moe_pin_experts = can_pin && params.load_mode == LLAMA_LOAD_MODE_AUTO;
+        LOG_INF("%s: Qwen4Exp routed experts: %s, --load-mode %s, no device cache\n",
+                __func__, line_placement.c_str(), line_load.c_str());
+        return;
+    }
+    const bool pinned = can_pin && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+        params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+
+    // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
+    // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
+    // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
+    // the compute buffers that are lent to the cache hold experts during generation too
+    const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
+    std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
+    bool tune_hint = false;
+    if (!keep.cpu_share) {
+        // not on an integrated GPU: the device copies the misses within the RAM, faster than the CPU computes them
+        // not with host experts that the RAM cannot hold: the CPU would read them from the file
+        tune_hint  = !igpu && cached < 0.5 && (pinned || (ram_avail > 0 && ram_need <= ram_avail));
+        line_share = string_format("%.2f (not measured on this machine)", (double) params.moe_cache_cpu_share);
+    }
+
+    // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
+    // decode runs on --threads; --threads-batch only matters for ubatches of 2 to 8 tokens
+    const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency();
+    std::string line_threads = string_format("%d, batch %d (not changed)", params.cpuparams.n_threads, params.cpuparams_batch.n_threads);
+    if (params.moe_cache_cpu_share > 0.0f && pinned && m.devs.size() == 1 && n_cpu > 2) {
+        const int32_t limit = n_cpu - 2;
+        if (params.cpuparams.n_threads > limit && keep.threads) {
+            line_threads = string_format("%d, batch %d (kept as given, fewer than 2 of %d CPUs are free for a CPU share within the graph)",
+                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, n_cpu);
+        } else {
+            bool changed = false;
+            if (params.cpuparams.n_threads > limit) {
+                params.cpuparams.n_threads = limit;
+                changed = true;
+            }
+            if (!keep.threads_batch && params.cpuparams_batch.n_threads > limit) {
+                params.cpuparams_batch.n_threads = limit;
+                changed = true;
+            }
+            line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
+                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
         }
     }
 
@@ -1749,6 +1868,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
+
+    if (!llama_model_supports_moe_cache(model)) {
+        params.moe_cache_size = 0;
+        params.moe_cache_cpu_share = 0.0f;
+    }
+    if (params.fit_params || params.moe_fit_host_compute || params.moe_pin_experts) {
+        llama_model_set_memory_targets(model, params.fit_params_target, params.moe_fit_host_compute, params.moe_pin_experts);
+    }
 
     if (model_only) {
         return;

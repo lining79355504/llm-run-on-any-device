@@ -562,7 +562,8 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
     auto verbosity = common_log_get_verbosity(level);
     // Show runtime cache diagnostics at the normal server verbosity without the model loader trace.
     if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
-            strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
+            strncmp(text, "Memory budget:", 14) == 0 || strncmp(text, "MoE shared:", 11) == 0 ||
+            strncmp(text, "MoE pin:", 8) == 0 || strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
         verbosity = LOG_LEVEL_INFO;
     }
     if (verbosity <= common_log_verbosity_thold) {

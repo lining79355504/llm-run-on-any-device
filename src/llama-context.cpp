@@ -169,6 +169,39 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static void log_memory_pools(const llama_model & model, const llama_memory_breakdown & buffers, size_t paged, size_t mapped) {
+    const auto & budget = model.hparams.budget;
+    constexpr double mib = 1024.0*1024;
+    if (!budget.enabled) {
+        LLAMA_LOG_INFO("Memory budget: mode=legacy\n");
+        return;
+    }
+
+    llama_memory_breakdown_data host;
+    std::map<ggml_backend_dev_t, llama_memory_breakdown_data> devices;
+    for (const auto & [buft, data] : buffers) {
+        auto * dev = ggml_backend_buft_get_device(buft);
+        auto & pool = !dev || ggml_backend_buft_is_host(buft) || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host : devices[dev];
+        pool.model   += data.model;
+        pool.context += data.context;
+        pool.compute += data.compute;
+    }
+    // Mappings and virtual K/V are logical sizes. Use OS counters for remaining room.
+    LLAMA_LOG_INFO("Memory budget: pool=RAM stage=loaded free_mib=%.1f model_buffers_mib=%.1f fixed_context_mib=%.1f paged_kv_mib=%.1f compute_mib=%.1f kv_reserve_mib=%.1f pin_max_mib=%u\n",
+            llama_get_memory_available()/mib, host.model/mib, budget.remaining(host.context, paged)/mib, paged/mib,
+            host.compute/mib, budget.host_reserve(mapped)/mib, budget.moe_pin_max_mib);
+    for (const auto & device : model.devices) {
+        if (ggml_backend_dev_type(device.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(device.dev, &free, &total);
+        const auto & pool = devices[device.dev];
+        LLAMA_LOG_INFO("Memory budget: pool=VRAM stage=loaded device=%s total_mib=%.1f free_mib=%.1f model_buffers_mib=%.1f context_mib=%.1f compute_mib=%.1f reserve_mib=%.1f\n",
+                ggml_backend_dev_name(device.dev), total/mib, free/mib, pool.model/mib, pool.context/mib, pool.compute/mib, budget.device_margin(device.fit_target)/mib);
+    }
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -403,8 +436,12 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
-    cparams.moe_cache_size      = params.moe_cache_size;
-    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    const bool cache_supported = llama_model_supports_moe_cache(&model);
+    cparams.moe_cache_size      = cache_supported ? params.moe_cache_size : 0;
+    cparams.moe_cache_cpu_share = cache_supported ? params.moe_cache_cpu_share : 0.0f;
+    if (!cache_supported && !model.no_alloc() && (params.moe_cache_size || params.moe_cache_cpu_share)) {
+        LLAMA_LOG_WARN("Qwen4Exp uses routed experts directly. Ignoring --moe-cache-mib and --moe-cache-cpu-share.\n");
+    }
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -646,22 +683,40 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        auto * tier_kv = hparams.qsa_disk && memory ? static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn() : nullptr;
+        const size_t paged = tier_kv ? tier_kv->get_paged_bytes() : 0;
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, paged);
         } else if (llama_moe_cache::required(model)) {
+            if (!cache_supported) {
+                throw std::runtime_error("Qwen4Exp requires CPU-readable routed experts. Use -cmoe or a GPU placement.");
+            }
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+        } else if (!cache_supported && !model.no_alloc()) {
+            moe_host = std::make_unique<llama_moe_host>(model, paged);
         }
 
         sched_reserve();
 
         if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
             const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
-            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+            auto * tier = tier_kv ? tier_kv->get_tier() : nullptr;
+            if (tier && !rows) {
+                throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
+            }
+            const size_t mapped = moe_host->unpinned_mapped_bytes();
+            if (tier) {
+                tier->set_moe(mapped);
+            }
+            log_memory_pools(model, memory_breakdown(), paged, mapped);
+            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f hot_split=%d pack_requested=%d\n",
                     llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
                     rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
-                    cparams.moe_cache_cpu_share, (int) hparams.moe_cache_lora_split, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack);
+                    cparams.moe_cache_cpu_share, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack);
             if (!hparams.indexer_kpool) {
                 LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
+            } else if (!tier) {
+                LLAMA_LOG_INFO("QSA pinned policy: state=%s (KV only)\n", hparams.qsa_disk ? "tier_unavailable" : "tier_off");
             }
         } else if (!model.no_alloc() && (getenv("LLAMA_QSA_LOG_EVERY") || getenv("LLAMA_QSA_HOT_ROWS") || getenv("LLAMA_QSA_BLOCK_SIZE"))) {
             LLAMA_LOG_INFO("QSA inactive: arch=%s, these settings apply only to qwen4exp\n", llm_arch_name(model.arch));
@@ -696,6 +751,7 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    moe_host.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -790,6 +846,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        if (model.hparams.qsa_disk && cparams.flash_attn && !cparams.fused_kv_rows && memory) {
+            auto * hybrid = static_cast<llama_memory_hybrid_idx *>(memory.get());
+            if (hybrid->get_mem_attn()->get_tier()) {
+                hybrid->use_host_rows();
+                cparams.fused_kv_rows = true;
+                LLAMA_LOG_WARN("QSA tier: device row kernel unavailable, using sparse CPU attention\n");
+            }
+        }
         if (cparams.fused_kv_rows && cparams.kv_unified) {
             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
@@ -2112,8 +2176,7 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
                 adapted += layer.has_lora(*loras);
             }
         }
-        LLAMA_LOG_INFO("MoE LoRA: adapters=%zu routed_layers_modified=%zu/%zu split_blocked_by_lora=%zu cache=%s\n",
-                loras->size(), adapted, routed, model.hparams.moe_cache_lora_split ? adapted : routed, moe_cache ? "on" : "off");
+        LLAMA_LOG_INFO("MoE LoRA: adapters=%zu routed_layers_modified=%zu/%zu cache=off\n", loras->size(), adapted, routed);
     }
 
     sched_need_reserve = true;
@@ -2161,6 +2224,12 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (mctx && model.hparams.qsa_disk && static_cast<llama_memory_hybrid_idx *>(memory.get())->rebalance_hot(sched.get())) {
+        gf_res_prev_active = nullptr;
+        if (moe_cache) {
+            moe_cache->borrow_invalidate();
+        }
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2234,6 +2303,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
+        return nullptr;
+    }
+
+    if (mctx && model.hparams.qsa_disk && !static_cast<const llama_memory_hybrid_idx_context *>(mctx)->finish_tier()) {
+        ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
@@ -3775,6 +3849,8 @@ class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
 
+    tensor_mode mode() const override { return tensor_mode::metadata; }
+
     void write(const void * /* src */, size_t size) override {
         size_written += size;
     }
@@ -3799,6 +3875,8 @@ private:
 
 class llama_io_write_host : public llama_io_write_i {
 public:
+    tensor_mode mode() const override { return tensor_mode::direct; }
+
     llama_io_write_host(
             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
@@ -3871,6 +3949,8 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
+    bool direct() const override { return true; }
+
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
     ~llama_io_read_host() {
@@ -3945,6 +4025,8 @@ private:
 
 class llama_io_write_file : public llama_io_write_i {
 public:
+    tensor_mode mode() const override { return tensor_mode::direct; }
+
     llama_io_write_file(llama_file * f) : file(f) {}
 
     void write(const void * src, size_t size) override {
@@ -3970,6 +4052,8 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
+    bool direct() const override { return true; }
+
     llama_io_read_file(llama_file * f) : file(f) {}
 
     void read(void * dst, size_t size) override {
@@ -4643,12 +4727,19 @@ void llama_context::perf_reset() {
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
+    if (model.hparams.budget.enabled) {
+        ret[ggml_backend_cpu_buffer_type()].budget = model.hparams.budget;
+    }
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
+        }
+        if (model.no_alloc() && model.hparams.qsa_disk && cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask) {
+            auto * kv = static_cast<const llama_memory_hybrid_idx *>(memory.get())->get_mem_attn();
+            llama_kv_tier::estimate_pin_budget(model.hparams, kv->get_paged_bytes(), ret[ggml_backend_cpu_buffer_type()]);
         }
     }
     if (moe_cache) {

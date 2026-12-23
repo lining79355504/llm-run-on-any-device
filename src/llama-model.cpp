@@ -1879,6 +1879,49 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+// Allocate each weight once. Keep the per-step projections ahead of routed experts and input embeddings.
+static ggml_backend_buffer_t allocate_host_weights(
+        llama_model & model, ggml_context * ctx, ggml_backend_buffer_type_t host,
+        std::vector<ggml_backend_buffer_ptr> & bufs) {
+    const auto & budget = model.hparams.budget;
+    const size_t alignment = ggml_backend_buft_get_alignment(host);
+    const size_t available = llama_get_memory_available();
+    size_t room = model.cuda_host_type() == host ? budget.pin_room(model.host_pinned.load(), available, 0) : 0;
+    std::vector<ggml_tensor *> weights, pinned, pageable;
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        weights.push_back(t);
+    }
+    std::stable_sort(weights.begin(), weights.end(), [&](const ggml_tensor * a, const ggml_tensor * b) {
+        return model.host_pin_priority(a) < model.host_pin_priority(b);
+    });
+    for (auto * t : weights) {
+        const size_t size = GGML_PAD(ggml_backend_buft_get_alloc_size(host, t), alignment);
+        if (size <= room) {
+            pinned.push_back(t);
+            room -= size;
+        } else {
+            pageable.push_back(t);
+        }
+    }
+    if (!pinned.empty()) {
+        auto * buf = ggml_backend_buft_alloc_buffer_n(host, pinned.data(), (int) pinned.size());
+        if (!buf) {
+            return nullptr;
+        }
+        // CUDA can fall back to CPU for individual chunks of a multi-buffer.
+        for (auto * t : pinned) {
+            if (ggml_backend_buffer_get_type(t->buffer) == host) {
+                model.host_pinned += GGML_PAD(ggml_backend_buft_get_alloc_size(host, t), alignment);
+            }
+        }
+        if (pageable.empty()) {
+            return buf;
+        }
+        bufs.emplace_back(buf);
+    }
+    return ggml_backend_buft_alloc_buffer_n(ggml_backend_cpu_buffer_type(), pageable.data(), (int) pageable.size());
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2127,6 +2170,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
+            } else if (hparams.budget.gpu_pin_explicit && std::strcmp(ggml_backend_buft_name(buft), "CUDA_Host") == 0) {
+                buf = allocate_host_weights(*this, ctx, buft, bufs);
             } else {
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
             }
@@ -2654,6 +2699,42 @@ size_t llama_model::n_devices() const {
 
 const float * llama_model::tensor_split() const {
     return params.tensor_split;
+}
+
+int llama_model::host_pin_priority(const ggml_tensor * t) const {
+    if (t == tok_embd && t != output) {
+        return 2;
+    }
+    return std::strstr(t->name, "_exps.") ? 1 : 0;
+}
+
+ggml_backend_buffer_type_t llama_model::cuda_host_type() const {
+    if (!no_host() && n_gpu_layers() > 0) {
+        for (const auto & d : devices) {
+            if (ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev)), "CUDA") != 0) {
+                continue;
+            }
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(d.dev, &props);
+            if (props.caps.host_buffer) {
+                return ggml_backend_dev_host_buffer_type(d.dev);
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool llama_model::reserve_host_pin(size_t bytes) const {
+    const auto & budget = hparams.budget;
+    size_t used = host_pinned.load();
+    const size_t available = llama_get_memory_available();
+    while (bytes <= budget.pin_room(used, available, budget.pending_compute)) {
+        if (host_pinned.compare_exchange_weak(used, used + bytes)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t llama_model::n_gpu_layers() const {
@@ -3801,6 +3882,22 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
 
 size_t llama_model_lazy_size(const struct llama_model * model) {
     return model->lazy_size();
+}
+
+bool llama_model_supports_moe_cache(const llama_model * model) {
+    return model->arch != LLM_ARCH_QWEN4EXP;
+}
+
+void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute, bool pin_experts) {
+    model->pin_host_experts = pin_experts;
+    auto & budget = model->hparams.budget;
+    if (!budget.enabled) {
+        return;
+    }
+    budget.pending_compute = host_compute;
+    for (size_t i = 0; i < model->devices.size() && !margins.empty(); ++i) {
+        model->devices[i].fit_target = margins[std::min(i, margins.size() - 1)];
+    }
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

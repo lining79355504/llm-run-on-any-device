@@ -178,8 +178,9 @@ static void * ggml_cuda_host_malloc(size_t size) {
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
-        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
-                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        ggml_log_internal(size >= 64*1024*1024 ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_DEBUG,
+                          "%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
+                          size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return nullptr;
     }
 
@@ -3330,6 +3331,8 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
 
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (!ggml_cuda_register_host_enabled()) {
+        GGML_LOG_INFO("%s: disabled by %s\n", __func__,
+                      ggml_cuda_pinned_memory_disabled() ? "GGML_CUDA_NO_PINNED" : "GGML_CUDA_REGISTER_HOST or platform default");
         return false;
     }
 
@@ -3339,8 +3342,8 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
         // clear the error
         (void)cudaGetLastError();
 
-        GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
-                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        GGML_LOG_WARN("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
+                      size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
     }
     return true;

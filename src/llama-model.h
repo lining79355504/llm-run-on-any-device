@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -703,6 +704,7 @@ struct llama_device {
     bool is_meta;
 
     ggml_backend_dev_t dev;
+    size_t fit_target = 0;
 };
 
 struct llama_meta_device_get_split_state_userdata {
@@ -1003,6 +1005,13 @@ struct llama_model {
 
     // the gguf metadata string arrays kept after load, see load_hparams()
     std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
+
+    bool pin_host_experts = false;
+    mutable std::atomic<size_t> host_pinned { 0 };
+
+    int host_pin_priority(const ggml_tensor * t) const;
+    ggml_backend_buffer_type_t cuda_host_type() const;
+    bool reserve_host_pin(size_t bytes) const;
 
     // list of devices used in this model
     std::vector<llama_device> devices;

@@ -1,8 +1,8 @@
 # llama.cpp
 
-**暗影精灵 4 · Qwen4 V7**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [分级缓存测试数据](omen4/kvmem-v7.csv)
+**暗影精灵 4 · Qwen4 V10**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [无权重回迁测试](tests/test-kv-tier.cpp) · [V10 磁盘读写对照](omen4/kv-io-v10.csv)
 
-本分支支持 Qwen4Exp 的 CPU/GPU 分级 KV、分段注意力和实验性 CUDA 打包上传。首次使用建议先走中文指南里的本机配置，再用同一段长文本对照测试。GTX 1050 Ti 的实际吞吐量仍需实机验证。
+Qwen4Exp 使用独立的主存与显存预算。单卡 CUDA 配合 `--moe-cache-fit` 和 `-fit on` 时，显存不足会下调 GPU 层数。设置 `$env:LLAMA_GPU_PINNED_MIB = '16384'` 可把模型权重和回落到主存的常驻状态的 CUDA 锁页额度设为 16 GiB。路由专家不再建立显存缓存副本。QSA 继续使用四级 KV 和按需磁盘读写。默认测试容量为 1,048,576，实际预填 40,000 个 token。详见 [Windows 编译与启动](omen4/README.zh-CN.md) 和 [模拟锁页测试](omen4/pin-matrix.csv)。GTX 1050 Ti 速度仍待实测。
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 

@@ -525,6 +525,9 @@ static size_t llama_moe_cache_mem_available() {
 #endif
 }
 
+// Optional background reads yield to the expert reader across contexts.
+static std::atomic<unsigned> active_expert_reads{0};
+
 // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
 // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
 struct moe_cache_reader {
@@ -776,6 +779,10 @@ struct moe_cache_reader {
             }
             return;
         }
+        struct read_guard {
+            read_guard()  { ++active_expert_reads; }
+            ~read_guard() { --active_expert_reads; }
+        } guard;
         stage & st = it->second;
 
         // the workers are idle between uploads
@@ -857,6 +864,7 @@ struct moe_cache_pins {
         size_t size;
         size_t refs;
         void (*unpin)(void *);
+        const llama_model * owner;
     };
 
     struct table_t {
@@ -887,6 +895,9 @@ struct moe_cache_pins {
             const auto it = t.entries.find(key);
             if (it != t.entries.end() && --it->second.refs == 0) {
                 it->second.unpin(key.second);
+                if (it->second.owner) {
+                    it->second.owner->host_pinned -= it->second.size;
+                }
                 t.total_bytes -= it->second.size;
                 t.entries.erase(it);
             }
@@ -901,9 +912,9 @@ struct moe_cache_pins {
         return ptrs.empty();
     }
 
-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
+    // Share registrations across contexts. Only auto mode can register mmap ranges.
     // returns the bytes newly pinned by this call
-    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
+    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings, size_t paged_bytes) {
         // -lm mmap and --no-host keep the weights pageable
         if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
             return 0;
@@ -912,6 +923,7 @@ struct moe_cache_pins {
         auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
         auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
         if (pin_fn == nullptr || unpin_fn == nullptr) {
+            LLAMA_LOG_INFO("MoE pin: backend=%s reason=registration_unsupported\n", ggml_backend_reg_name(reg));
             return 0;
         }
 
@@ -920,6 +932,8 @@ struct moe_cache_pins {
 
         // reuse ranges already pinned by another context, collect unpinned weights in the file mappings
         std::map<void *, size_t> ranges;
+        std::vector<void *> ordered;
+        const bool prioritize = model.arch == LLM_ARCH_QWEN4EXP;
         size_t n_bytes = 0;
         for (const ggml_tensor * t : weights) {
             if (!t->data || ptrs.count(t->data)) {
@@ -942,6 +956,9 @@ struct moe_cache_pins {
                 const uintptr_t base = (uintptr_t) m.addr;
                 if (ptr >= base && ptr + size <= base + m.size) {
                     if (ranges.emplace(t->data, size).second) {
+                        if (prioritize) {
+                            ordered.push_back(t->data);
+                        }
                         n_bytes += size;
                     }
                     break;
@@ -952,46 +969,70 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
-        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
-        size_t ram_free;
-        size_t ram_total;
+        const auto & budget = model.hparams.budget;
+        size_t ram_free = 0, ram_total = 0;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-        const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        if (budget.enabled) {
+            ram_free = llama_moe_cache_mem_available();
+        }
+        size_t n_dev = 1;
 #ifdef _WIN32
-        size_t n_dev = 0;
-        for (const auto & d : model.devices) {
-            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
-                n_dev++;
-            }
-        }
-        if (n_dev > 1) {
-            budget /= n_dev;
-        }
+        // WDDM maps each registered range on every initialized GPU of this backend.
+        n_dev = std::count_if(model.devices.begin(), model.devices.end(), [reg](const llama_device & d) {
+            return ggml_backend_dev_backend_reg(d.dev) == reg;
+        });
 #endif
-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        const size_t rem = budget.registration(ram_total, ram_free, tab.total_bytes, n_dev, paged_bytes);
+        if (budget.enabled) {
+            LLAMA_LOG_INFO("Memory budget: pool=RAM stage=register total_mib=%.1f free_mib=%.1f registered_mib=%.1f pending_mib=%.1f allowance_mib=%.1f devices=%zu\n",
+                    ram_total/1048576.0, ram_free/1048576.0, tab.total_bytes/1048576.0,
+                    budget.pending_host(paged_bytes)/1048576.0, rem/1048576.0, n_dev);
+        }
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
         size_t n_pinned = 0;
-        for (const auto & [ptr, size] : ranges) {
-            if (size > rem - n_pinned || !pin_fn(ptr, size)) {
+        if (!prioritize) {
+            for (const auto & range : ranges) {
+                ordered.push_back(range.first);
+            }
+        }
+        size_t skipped = 0;
+        for (void * ptr : ordered) {
+            const size_t size = ranges.at(ptr);
+            const bool fits = size <= rem - n_pinned;
+            if (prioritize && !fits) {
+                ++skipped;
+                continue;
+            }
+            const auto * owner = budget.gpu_pin_explicit ? &model : nullptr;
+            if (owner && !owner->reserve_host_pin(size)) {
+                ++skipped;
+                continue;
+            }
+            if (!fits || !pin_fn(ptr, size)) {
+                if (owner) {
+                    owner->host_pinned -= size;
+                }
+                LLAMA_LOG_INFO("MoE pin: backend=%s reason=%s next_mib=%.2f remaining_mib=%.2f\n",
+                        ggml_backend_reg_name(reg), fits ? "registration_failed_or_disabled" : "budget",
+                        size/1048576.0, (rem - n_pinned)/1048576.0);
                 break;
             }
             if (n_pinned == 0 && ranges.size() > 1) {
                 LLAMA_LOG_INFO("%s: pinning %.2f MiB of mmap'd weights in place...\n", __func__, std::min(n_bytes, rem)/1024.0/1024.0);
             }
             const auto key = std::make_pair(reg, ptr);
-            tab.entries.emplace(key, entry{ size, 1, unpin_fn });
+            tab.entries.emplace(key, entry{ size, 1, unpin_fn, owner });
             handles.push_back(key);
             ptrs.insert(ptr);
             n_pinned += size;
         }
         tab.total_bytes += n_pinned;
+        if (skipped) {
+            LLAMA_LOG_INFO("MoE pin: backend=%s reason=budget skipped_tensors=%zu\n", ggml_backend_reg_name(reg), skipped);
+        }
 
-        // nothing is logged when nothing is pinned: registration is disabled or failed, or the first weight is over the budget
         if (n_pinned == n_bytes) {
             LLAMA_LOG_INFO("%s: pinned %.2f MiB of mmap'd weights in place, -lm mmap does not pin them\n", __func__, n_pinned/1024.0/1024.0);
         } else if (n_pinned > 0) {
@@ -1217,7 +1258,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         time_lookups = model.hparams.qsa_log_every != 0;
@@ -1582,7 +1623,7 @@ struct llama_moe_cache::impl {
             const size_t mem_before = llama_moe_cache_mem_available();
             size_t newly_pinned = 0;
             for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings);
+                newly_pinned += pins.pin(model, reg, experts, mappings, paged_bytes);
             }
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
@@ -3004,11 +3045,134 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, paged_bytes)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
+
+// Shared experts follow ordinary layer placement. Count their buffers separately from the routed cache.
+static void log_shared_experts(const llama_model & model) {
+    size_t layers = 0, gpu_layers = 0, host_layers = 0, mixed_layers = 0, other_layers = 0;
+    size_t gpu_bytes = 0, host_bytes = 0, other_bytes = 0;
+    std::unordered_set<const void *> counted;
+    for (const auto & layer : model.layers) {
+        bool gpu = false, host = false, other = false;
+        for (const auto * t : { layer.ffn_gate_inp_shexp, layer.ffn_gate_shexp, layer.ffn_up_shexp, layer.ffn_down_shexp }) {
+            if (!t) {
+                continue;
+            }
+            if (!t->buffer || !t->data) {
+                other = true;
+                continue;
+            }
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            const size_t bytes = counted.insert(t->data).second ? ggml_nbytes(t) : 0;
+            if (ggml_backend_buffer_is_host(t->buffer) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                host = true;
+                host_bytes += bytes;
+            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                gpu = true;
+                gpu_bytes += bytes;
+            } else {
+                other = true;
+                other_bytes += bytes;
+            }
+        }
+        if (!gpu && !host && !other) {
+            continue;
+        }
+        ++layers;
+        if (int(gpu) + int(host) + int(other) > 1) {
+            ++mixed_layers;
+        } else if (gpu) {
+            ++gpu_layers;
+        } else if (host) {
+            ++host_layers;
+        } else {
+            ++other_layers;
+        }
+    }
+    LLAMA_LOG_INFO("MoE shared: layers=%zu gpu_layers=%zu host_layers=%zu mixed_layers=%zu other_layers=%zu gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
+            layers, gpu_layers, host_layers, mixed_layers, other_layers, gpu_bytes/1048576.0, host_bytes/1048576.0, other_bytes/1048576.0);
+}
+
+struct llama_moe_host::impl {
+    moe_cache_pins registrations;
+};
+
+llama_moe_host::llama_moe_host(const llama_model & model, size_t paged_bytes) {
+    log_shared_experts(model);
+    const auto mappings = model.get_mappings();
+    const auto & budget = model.hparams.budget;
+    std::vector<const ggml_tensor *> weights;
+    std::unordered_set<const void *> counted;
+    for (const auto & item : model.tensors_by_name) {
+        const auto * t = item.second;
+        if (t->buffer && t->data && ggml_backend_buffer_is_host(t->buffer) && counted.insert(t->data).second) {
+            weights.push_back(t);
+        }
+    }
+    if ((model.pin_host_experts || budget.gpu_pin_explicit) && !mappings.empty() && model.cuda_host_type()) {
+        std::stable_sort(weights.begin(), weights.end(), [&](const ggml_tensor * a, const ggml_tensor * b) {
+            return model.host_pin_priority(a) < model.host_pin_priority(b);
+        });
+        for (const auto & d : model.devices) {
+            auto * reg = ggml_backend_dev_backend_reg(d.dev);
+            if (std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+                pins = std::make_unique<impl>();
+                pins->registrations.pin(model, reg, weights, mappings, paged_bytes);
+                break;
+            }
+        }
+    }
+
+    size_t host = 0, registered = 0, cuda_host = 0;
+    size_t all = 0, pinned = 0, fixed = 0, routed = 0, input = 0;
+    for (const auto * t : weights) {
+        const size_t bytes = ggml_nbytes(t);
+        const bool in_place = pins && pins->registrations.has(t);
+        const bool direct = std::strcmp(ggml_backend_buffer_name(t->buffer), "CUDA_Host") == 0;
+        const int priority = model.host_pin_priority(t);
+        all += bytes;
+        if (in_place || direct) {
+            pinned += bytes;
+            (priority == 0 ? fixed : priority == 1 ? routed : input) += bytes;
+        }
+        if (priority != 1) {
+            continue;
+        }
+        host += bytes;
+        if (in_place) {
+            registered += bytes;
+        } else if (direct) {
+            cuda_host += bytes;
+        } else {
+            const uintptr_t addr = (uintptr_t) t->data;
+            for (const auto & m : mappings) {
+                const uintptr_t base = (uintptr_t) m.addr;
+                if (addr >= base && bytes <= m.size && addr - base <= m.size - bytes) {
+                    mapped += bytes;
+                    break;
+                }
+            }
+        }
+    }
+    LLAMA_LOG_INFO("Memory budget: pool=RAM stage=weights host_mib=%.3f pinned_mib=%.3f fixed_pinned_mib=%.3f routed_pinned_mib=%.3f input_pinned_mib=%.3f pageable_mib=%.3f\n",
+            all/1048576.0, pinned/1048576.0, fixed/1048576.0, routed/1048576.0, input/1048576.0, (all - pinned)/1048576.0);
+    if (budget.gpu_pin_explicit) {
+        LLAMA_LOG_INFO("Memory budget: pool=RAM stage=pin limit_mib=%u used_mib=%.3f\n", budget.moe_pin_max_mib, model.host_pinned.load()/1048576.0);
+    }
+    LLAMA_LOG_INFO("MoE pin: load_mode=%s no_host=%d cache=0 host_experts_mib=%.2f cuda_host_mib=%.2f registered_mib=%.2f other_host_mib=%.2f graph_layers=0 replica_mib=0 borrowed_bytes=0\n",
+            llama_load_mode_name(model.load_mode()), (int) model.no_host(), host/1048576.0,
+            cuda_host/1048576.0, registered/1048576.0, (host - cuda_host - registered)/1048576.0);
+}
+
+llama_moe_host::~llama_moe_host() = default;
+
+bool llama_moe_cache::reading_experts() {
+    return active_expert_reads.load(std::memory_order_relaxed) != 0;
+}
 
 // Read just the two counters after the scheduler has synchronized. Keep the device's LRU state in place.
 void llama_moe_cache::log_live_stats() const {
@@ -3113,9 +3277,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.res->add_input(std::move(input));
     }
 
-    // An adapter on a routed projection would apply the same delta in both paths.
-    const bool split_ok = g.loras->empty() || (g.hparams.moe_cache_lora_split && !layer.has_lora(*g.loras));
-    bool cpu_part = !layer.weight_before_ffn && split_ok;
+    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -3190,7 +3352,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && split_ok;
+        const bool two_pass = !layer.biases && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;
@@ -3324,7 +3486,7 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
 }
 
 uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev) {
-    if (model.hparams.n_expert == 0 || ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) != SIZE_MAX) {
+    if (!llama_model_supports_moe_cache(&model) || model.hparams.n_expert == 0 || ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) != SIZE_MAX) {
         return 0;
     }
     uint32_t n_tokens = (uint32_t) impl::max_batch;

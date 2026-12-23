@@ -6,8 +6,10 @@
 #include "llama.h"
 #include "chat.h"
 
+#include <charconv>
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -297,7 +299,27 @@ int llama_completion(int argc, char ** argv) {
         }
     }
 
-    // Tokenize negative prompt
+    // Expand only the synthetic benchmark seed. Keep a leading BOS once.
+    const char * bench_tokens = std::getenv("LLAMA_OMEN_PROMPT_TOKENS");
+    if (bench_tokens) {
+        int depth = 0;
+        const char * end = bench_tokens + std::strlen(bench_tokens);
+        const auto parsed = std::from_chars(bench_tokens, end, depth);
+        const size_t first = llama_vocab_get_add_bos(vocab) && !embd_inp.empty() && embd_inp.front() == llama_vocab_bos(vocab) ? 1 : 0;
+        if (parsed.ec != std::errc() || parsed.ptr != end || depth < 2 || depth > n_ctx - 4 ||
+                params.n_predict < 1 || params.n_predict > n_ctx - depth || params.conversation_mode ||
+                params.interactive || !path_session.empty() || !mem || llama_model_has_encoder(model) || embd_inp.size() <= first) {
+            LOG_ERR("LLAMA_OMEN_PROMPT_TOKENS requires a plain seed, no session, and room for prompt and generation\n");
+            return 1;
+        }
+        const size_t seed = embd_inp.size();
+        embd_inp.resize(depth);
+        for (size_t i = seed; i < embd_inp.size(); ++i) {
+            embd_inp[i] = embd_inp[i - (seed - first)];
+        }
+        LOG_INF("Synthetic prompt: seed_tokens=%zu input_tokens=%zu context=%d\n", seed, embd_inp.size(), n_ctx);
+    }
+
     if ((int) embd_inp.size() > n_ctx - 4) {
         LOG_ERR("%s: prompt is too long (%d tokens, max %d)\n", __func__, (int) embd_inp.size(), n_ctx - 4);
         return 1;
@@ -647,6 +669,15 @@ int llama_completion(int argc, char ** argv) {
                     return 1;
                 }
                 n_session_consumed += embd.size();
+                if (bench_tokens && n_past == (int) embd_inp.size()) {
+                    llama_synchronize(ctx);
+                    const int actual = llama_memory_seq_pos_max(mem, 0) + 1;
+                    if (actual != n_past) {
+                        LOG_ERR("Synthetic prefill expected %d tokens, got %d\n", n_past, actual);
+                        return 1;
+                    }
+                    LOG_INF("Synthetic prefill complete: input_tokens=%d\n", actual);
+                }
                 if (save_now) {
                     session_do_save = false;
                 }
@@ -694,6 +725,10 @@ int llama_completion(int argc, char ** argv) {
                 common_sampler_accept(smpl, embd_inp[n_consumed], /* accept_grammar= */ false);
 
                 ++n_consumed;
+                // Keep the last prompt batch out of the single-token decode timings.
+                if (bench_tokens && params.n_batch >= 3 && (int) embd.size() == params.n_batch - 1 && (int) embd_inp.size() - n_consumed == 2) {
+                    break;
+                }
                 if ((int) embd.size() == params.n_batch) {
                     break;
                 }
@@ -948,6 +983,7 @@ int llama_completion(int argc, char ** argv) {
 
     LOG("\n\n");
     common_perf_print(ctx, smpl);
+    common_log_flush(common_log_main());
 
     llama_backend_free();
 

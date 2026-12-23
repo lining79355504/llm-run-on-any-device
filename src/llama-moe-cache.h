@@ -58,13 +58,14 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes = 0);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 
     void log_live_stats() const;
+    static bool reading_experts();
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
@@ -145,3 +146,17 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// Hold in-place host registrations for the lifetime of a context without a device cache.
+class llama_moe_host {
+public:
+    llama_moe_host(const llama_model & model, size_t paged_bytes);
+    ~llama_moe_host();
+
+    size_t unpinned_mapped_bytes() const { return mapped; }
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pins;
+    size_t mapped = 0;
+};

@@ -1,0 +1,5 @@
+cpu_simulation,mode,context,input_tokens,decode_steps,block_size,top_blocks,vram_target_mib,l3_cap_mib,first_decode_visible,sampled_logits,matched_baseline,sampled_resident_mib,sampled_cold_mib,read_bytes,write_bytes,sample_sha256
+adaptive,auto,1048576,732768,128,128,3,0,0,732769,39296,yes,201.266,0.000,0,0,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
+adaptive,dio,1048576,732768,128,128,3,0,0,732769,39296,yes,201.266,0.000,0,0,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
+forced_spill,auto,1048576,732768,128,128,3,1024,192,732769,39296,yes,192.000,9.266,622592,10338304,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
+forced_spill,dio,1048576,732768,128,128,3,1024,192,732769,39296,yes,192.000,9.266,622592,10338304,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453

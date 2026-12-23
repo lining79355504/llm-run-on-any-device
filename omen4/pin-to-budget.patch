@@ -1,0 +1,3569 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ **暗影精灵 4 · Qwen4 V10**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [无权重回迁测试](tests/test-kv-tier.cpp) · [V10 磁盘读写对照](omen4/kv-io-v10.csv)
+ 
+-本分支支持 Qwen4Exp 的分级 KV、顺序批量写入、Windows 并发读取和可选的只读文件映射。模型长测默认预留 1,048,576 个位置，每轮预填 732,768 个合成 token。启动日志中的 `QSA index` 显示索引层数与内存用量，`MoE pin` 显示专家权重的锁页情况。开启分级存储后，`--moe-cache-fit` 会单独估算可下沉的 K/V。GTX 1050 Ti 的实际吞吐量仍需实机验证。
++Qwen4Exp 默认对主存和每张独显独立计账，`Memory budget` 显示各池预算，`MoE shared` 显示共享专家实际分配的层数及大小。可查看[双池模拟结果](omen4/budget-fit.csv)。本分支支持 Qwen4Exp 的分级 KV、顺序批量写入、Windows 并发读取和可选的只读文件映射。模型长测默认预留 1,048,576 个位置，每轮预填 732,768 个合成 token。启动日志中的 `QSA index` 显示索引层数与内存用量，`MoE pin` 显示专家权重的锁页情况。开启分级存储后，`--moe-cache-fit` 会单独估算可下沉的 K/V。GTX 1050 Ti 的实际吞吐量仍需实机验证。
+ 
+ ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+ 
+diff --git a/omen4/README.md b/omen4/README.md
+--- a/omen4/README.md
++++ b/omen4/README.md
+@@ -1,6 +1,20 @@
+ # Qwen4-35B-A3B on an OMEN 4
+ 
+ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
++
++## RAM and VRAM budgets
++
++Use the full ZIP or apply [pin-to-budget.patch](pin-to-budget.patch) to the pinning release. Rebuild the executables and libraries together.
++
++Qwen4Exp defaults to `LLAMA_MEMORY_BUDGET=1`. The manager budgets physical RAM and each discrete GPU independently. Copies in the MoE cache and L1 consume VRAM even when their backing weights and K/V remain in RAM. Windows shared GPU memory consumes RAM. With tiering enabled, device fitting and L1 use the larger of the device's `--fit-target` and `LLAMA_KV_DISK_VRAM_RESERVE_MIB`. On the server with automatic fitting, the defaults give 1024 MiB. Devices share the hot-row count of the most constrained GPU. The cache banks and model placement remain fixed after initialization. Runtime pressure controls L1, L2 and L3 with `LLAMA_KV_DISK_ENABLE=1`.
++
++`LLAMA_MOE_PIN_MAX_MIB=18432` limits automatic direct loading and mapped expert registration. Available RAM, future compute buffers measured during fitting, K/V working sets, existing registrations and backend limits can reduce the eligible amount. On Windows, the mapped registration cap is divided among the backend's participating devices. Zero disables both automatic paths. Explicit `-lm dio` and `-lm none` still request host buffers. Set `LLAMA_MEMORY_BUDGET=0` to restore the previous policy.
++
++Check `Memory budget` logs for fitting, registration and loaded buffer sizes. The device context already includes the cache delta. Mapped buffers and paged history describe address ranges. Check `QSA tier total` for resident K/V. The `MoE shared` line separates shared expert weights from routed expert pin statistics. `-ot ".ffn_.*_exps.=CPU"` leaves `_shexp` weights with their layers. A positive `layers` equal to `gpu_layers` confirms discrete device buffers for all shared layers. Host buffers include CUDA_Host. These are storage locations, independent of individual kernel placement.
++
++Use `"-DPROFILES=tier_v10_legacy_budget;tier_v10"` with the comparison command below. `cache.csv` reports the first GPU and the aggregate shared expert counts. The log lists every GPU. The [19 simulated fit cases](budget-fit.csv) exercise separate pressure and limits on a 40-layer synthetic fixture. The cache budget can exceed the actual cache context delta when the fixture has few experts. No full-size host weights were allocated.
++
++[Four budget regression runs](budget-regression.csv) compared auto and dio loading with an adaptive L3 or a forced 192 MiB cap. A synthetic one-QSA-layer MoE model on CPU simulation processed 732,768 input tokens and 128 single-token steps per run. The fixture used 128-token blocks, Top-3 and no LoRA. The capped runs performed file reads and writes. All four matched the prior pinning build byte for byte on 39,296 sampled logits. The simulated GPU cannot measure Windows throughput or driver residency.
+ 
+ ## CUDA host memory and expert loading
+ 
+diff --git a/omen4/README.zh-CN.md b/omen4/README.zh-CN.md
+--- a/omen4/README.zh-CN.md
++++ b/omen4/README.zh-CN.md
+@@ -8,7 +8,7 @@
+ 
+ 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
+ 
+-解压最新完整源码包，在含有根目录 CMakeLists.txt 的目录打开 PowerShell。完整包包含全部更新。已有 V10 源码时，可先用 `git apply --check omen4/v10-to-732k.patch` 检查[长测补丁](v10-to-732k.patch)，再用 `git apply omen4/v10-to-732k.patch` 应用并重新编译。已有 V9 源码时，可将 [v9-to-v10.patch](v9-to-v10.patch) 放进 `omen4`，在根目录执行 `git apply --check omen4/v9-to-v10.patch`，成功后执行 `git apply omen4/v9-to-v10.patch`。从 V7 的 `a761107` 升级时，先用同样的方式依次应用 [v7-to-v8.patch](v7-to-v8.patch) 和 [v8-to-v9.patch](v8-to-v9.patch)。升级到 V10 后再应用长测补丁。已有长测版的用户可将 [732k-to-pin.patch](732k-to-pin.patch) 放在 `omen4`，先用 `git apply --check omen4/732k-to-pin.patch` 检查，再执行 `git apply omen4/732k-to-pin.patch`。更新后要重新编译。
++解压最新完整源码包，在含有根目录 CMakeLists.txt 的目录打开 PowerShell。完整包包含全部更新。已有 V10 源码时，可先用 `git apply --check omen4/v10-to-732k.patch` 检查[长测补丁](v10-to-732k.patch)，再用 `git apply omen4/v10-to-732k.patch` 应用并重新编译。已有 V9 源码时，可将 [v9-to-v10.patch](v9-to-v10.patch) 放进 `omen4`，在根目录执行 `git apply --check omen4/v9-to-v10.patch`，成功后执行 `git apply omen4/v9-to-v10.patch`。从 V7 的 `a761107` 升级时，先用同样的方式依次应用 [v7-to-v8.patch](v7-to-v8.patch) 和 [v8-to-v9.patch](v8-to-v9.patch)。升级到 V10 后再应用长测补丁。已有长测版的用户可将 [732k-to-pin.patch](732k-to-pin.patch) 放在 `omen4`，先用 `git apply --check omen4/732k-to-pin.patch` 检查，再执行 `git apply omen4/732k-to-pin.patch`。已有锁页版源码时，下载 [pin-to-budget.patch](pin-to-budget.patch) 后在根目录依次执行 `git apply --check omen4/pin-to-budget.patch` 和 `git apply omen4/pin-to-budget.patch`。更新后要重新编译。
+ 
+ ```powershell
+ cmake --version
+@@ -48,6 +48,8 @@
+ $env:LLAMA_QSA_HOT_SPLIT = '1'
+ $env:LLAMA_QSA_HOT_PACK = '0'
+ $env:LLAMA_QSA_LOG_EVERY = '16'
++$env:LLAMA_MEMORY_BUDGET = '1'
++$env:LLAMA_MOE_PIN_MAX_MIB = '18432'
+ $env:LLAMA_KV_DISK_ENABLE = '1'
+ $env:LLAMA_KV_DISK_PATH = Join-Path $env:LOCALAPPDATA 'llama-kv'
+ New-Item -ItemType Directory -Path $env:LLAMA_KV_DISK_PATH -Force | Out-Null
+@@ -90,6 +92,7 @@
+ | `-c`、`-np` | `1048576`、`1` | 上下文容量和并行槽位。实际历史长度看 `last_visible`。提高容量会增加 KV、索引及工作区需求。 |
+ | `-ctk`、`-ctv`、`-fa` | `q4_0`、`q4_0`、`on` | 分别设置 K、V 精度和 Flash Attention。量化 V 需要开启 FA。模型权重仍为 IQ4_XS。 |
+ | `-ngl`、`-ot` | `99`、`.ffn_.*_exps.=CPU` | 尽量把层放到 GPU，同时将匹配的路由专家权重放在 CPU。实际分配看启动日志。 |
++| `--fit-target` | 默认 1024 | 每卡的显存预留，单位 MiB。双池管理开启时，分层场景取它与 `LLAMA_KV_DISK_VRAM_RESERVE_MIB` 的较大值。 |
+ | `--moe-cache-fit` | 开启 | 按可用内存和 CPU 情况为没有显式指定的参数选择专家预算、加载模式、批次和线程等。 |
+ | `-lm`、`--load-mode` | 先省略 | 允许 `--moe-cache-fit` 按内存选择。显式指定 `-lm auto` 会固定自动映射路径，跳过加载模式的选择。`-lm dio` 和 `-lm none` 可直接申请 CUDA 主机缓冲区。 |
+ | `--moe-cache-mib` | 可先省略 | GPU 专家缓存预算，单位 MiB。显存有余量时可指定 `256` 做固定预算对照。要禁用缓存，去掉自动适配并设置 `--moe-cache-mib 0 --moe-cache-cpu-share 0`。 |
+@@ -105,16 +108,18 @@
+ 
+ | 环境变量 | 脚本设置 | 默认值 | 调整依据 |
+ | --- | --- | --- | --- |
++| `LLAMA_MEMORY_BUDGET` | `MEMORY_BUDGET` | 1 | Qwen4Exp 统一管理主存和每张独显。0 切回上一版策略。磁盘分层独立开关。 |
++| `LLAMA_MOE_PIN_MAX_MIB` | `MOE_PIN_MAX_MIB` | 18432 | 主机权重自动锁页上限，18 GiB。设 0 会跳过自动直接申请和新映射注册。显式 `-lm dio`、`-lm none` 等手动模式仍然优先。 |
+ | `LLAMA_KV_DISK_ENABLE` | `KV_DISK_ENABLE` | 0 | 1 开启 V10 自动分层，0 关闭。仅适用于 Qwen4Exp 单流 QSA 和行式 FA。|
+ | `LLAMA_KV_DISK_PATH` | `KV_DISK_PATH` | 系统临时目录 | 已存在、允许写入的本地目录。建议使用有充足空间的 SSD。 |
+ | `LLAMA_KV_DISK_RAM_RESERVE_MIB` | `KV_DISK_RAM_RESERVE_MIB` | 4096 | 希望留给系统和其他程序的可用物理内存。提高它会更早下沉。 |
+-| `LLAMA_KV_DISK_VRAM_RESERVE_MIB` | `KV_DISK_VRAM_RESERVE_MIB` | 512 | 按 GPU 后端报告的可用显存调整热槽。提高它会减少热槽。 |
++| `LLAMA_KV_DISK_VRAM_RESERVE_MIB` | `KV_DISK_VRAM_RESERVE_MIB` | 512 | 分层时的显存预留下限。仅在超过当前 `--fit-target` 时才会增加统一预留。 |
+ | `LLAMA_KV_DISK_CACHE_MIB` | `KV_DISK_CACHE_MIB` | 0 | 主存内可分页 K/V 的软上限，0 自动。测试可设 256，日常建议 0。 |
+ | `LLAMA_KV_DISK_BATCH_KIB` | `KV_DISK_BATCH_KIB` | 256 | 批量读和首次写入的单批上限，单位 KiB。范围 0 到 4096，向下按页对齐。0 或不足两页时逐页操作。 |
+ | `LLAMA_KV_DISK_QUEUE_DEPTH` | `KV_DISK_QUEUE_DEPTH` | 4 | Windows 批量按需读取时一组最多提交的文件区间数，范围 1 到 16。1 使用同步读，非 Windows 平台固定为 1。 |
+ | `LLAMA_KV_DISK_MMAP` | `KV_DISK_MMAP` | 0 | 设为 1 试用 64 MiB 只读映射窗口。映射命中时跳过显式文件读取队列。 |
+ | `LLAMA_KV_PREFETCH_MIB_S` | `KV_PREFETCH_MIB_S` | 32 | 后台回读目标上限，单位 MiB/s。推理活跃时取四分之一。0 关闭后台回读，保留按需读取。 |
+-| `LLAMA_MOE_CACHE_FIT_KV_MIB` | `MOE_CACHE_FIT_KV_MIB` | 1024 | `--moe-cache-fit` 估算专家加载方式时按此数值保留可分页 K/V 工作集。0 恢复按全量估算。该脚本项供 `compare.cmake` 使用，`check.cmake` 使用固定专家预算。 |
++| `LLAMA_MOE_CACHE_FIT_KV_MIB` | `MOE_CACHE_FIT_KV_MIB` | 1024 | `--moe-cache-fit` 估算专家加载方式时按此数值保留可分页 K/V 工作集。0 恢复按全量估算。映射注册也会为尚未驻留的工作集留空间。`check.cmake` 使用固定专家缓存大小。 |
+ | `LLAMA_KV_PINNED_MIB` | `KV_PINNED_MIB` | 32 | 每个上下文的锁页内存预算，单位 MiB，含上传暂存区和各层的 L2 副本。0 关闭。占用系统内存。 |
+ | `LLAMA_KV_MOE_GUARD_MIB` | `KV_MOE_GUARD_MIB` | 512 | 给尚未锁页的映射专家额外保留的可用内存上限。实际取专家映射量与此值中的较小值。0 取消额外预留。 |
+ | `LLAMA_QSA_HOT_ROWS` | `KV_HOT_ROWS` | 0 | 分层开启且未指定时使用 16640。显式指定 0 需要先关闭磁盘分层。正数须为 256 的倍数，每个分配到设备的 QSA 层单独使用这份行数。分级需要 FA、KV 卸载和单一 KV 流。 |
+@@ -132,22 +137,41 @@
+ 
+ **为什么示例用 16,640 行？** 若日志显示 `block=4 budget=2048`，8 个查询的最坏上界为 `8 * (2048 + 3)` 行，向上按 256 对齐后为 16,640。按 10 个 QSA 层、2 个 KV 头、头宽 256、Q4_0 K/V 估算，热槽约占 91.4 MiB。另计权重、索引、工作区、映射表和专家缓存。主存仍随上下文增长。可对照 8,192 或 32,768 行。
+ 
++### 主存和显存如何分账
++
++在暗影精灵 4 上，32 GiB DDR4 和 4 GiB 独显各自有容量限制。程序分别读取系统可用物理内存和每张 GPU 的可用显存。Windows 共享 GPU 内存来自主存。两边都保留的数据会各计一次，包括 GPU 专家缓存、热行副本及其在主存中的来源。
++
++| 池 | 启动阶段 | 运行阶段 |
++| --- | --- | --- |
++| 主存 | `--moe-cache-fit` 使用本次测量的主机权重、常驻上下文、KV 工作集、工作区和预留决定加载模式。单独的草稿和 MTP 仍按完整上下文估算。 | 可用主存决定 L2 申请或释放、L3 的目标驻留量和 L4 下沉或回读。已经分配的缓冲区不会从实时空闲值再减一次。 |
++| 每张独显 | 扣除该卡模型权重、上下文、计算缓冲区、有效显存预留和 64 MiB 余量。自动专家缓存再留 8 MiB 估算元数据，并带缓存复测。 | 分层开启时每 16 个微批检查一次 L1。多卡取最紧张设备允许的行数。显存紧张时收缩 L1，恢复到目标行数还需 128 MiB 回升余量。 |
++
++`--moe-cache-fit` 默认显存预留为 1,024 MiB，分层默认下限为 512 MiB，合并后是 1,024 MiB。若显存还有空间，可单独对照 `--fit-target 768`。留意 GPU 驱动、LoRA 和其他进程的额外分配。命令行指定 `--moe-cache-mib` 会固定专家缓存大小，超预算时可能加载失败。已经绑定计算图的专家缓存和模型权重在重启时重新分配。运行中只有分层 KV 动态调整。直接使用底层 API 或关闭拟合时，分层热槽使用自身的预留设置。
++
++**共享专家放在哪里**　`-ot ".ffn_.*_exps.=CPU"` 匹配路由专家。共享专家的四个张量为 `ffn_gate_inp_shexp`、`ffn_gate_shexp`、`ffn_up_shexp` 和 `ffn_down_shexp`，随各层正常分配。`-ngl 99` 且后端支持对应权重时，通常都落在独显，计入显存模型权重。它们不占路由专家缓存的槽位。检查 `MoE shared` 日志，`gpu_layers=layers` 且 `layers` 大于 0 表示所有共享专家权重都在独显缓冲区。`host_layers` 包括 CUDA_Host，`mixed_layers` 表示同层分布在不同内存类型，`other_layers` 是其余设备或未知情况。该行只统计基础模型权重，无法证明每个算子的执行设备或 WDDM 页的实时物理驻留。
++
++**模拟边界**　[19 组双池测量](budget-fit.csv)用合成 40 层模型和模拟的主存、显存及权重大小。在 1M 容量、10 个 QSA 层、Q4_0 缓存、`-ub 32` 下，假设主机权重为 18,432 MiB，选择直接加载需可用主存约 25,879 MiB。模拟可用主存 25,878 MiB 时保留 `auto`，25,879 MiB 时选 `dio`。此数值仅属于这组测试。预算上限不会生成额外权重，也不保证驱动能锁住 18 GiB。表中的 `cache_budget_mib` 为请求值，`cache_context_delta_mib` 是带缓存复测的设备上下文增量，已包括在 `context_mib` 中。
++
++[四轮双池回归](budget-regression.csv)使用 Apple M4 CPU 模拟设备、单 QSA 层的合成 MoE 模型、无 LoRA、128 token 分块和 Top-3。每轮在 1,048,576 个位置中输入 732,768 个随机 token，再解码 128 步。`auto` 和 `dio` 各测自动 L3 与 192 MiB 上限，四轮采样的 39,296 个 logits 均与锁页版逐字节一致。两轮限制 L3 的测试在第一次解码采样时均有 9.266 MiB 冷页，已触发临时文件读写。测试使用零主存基础预留，显存目标分别为 0 和 1,024 MiB。测试只验证分配与输出一致性，无法衡量 1050 Ti 实机吞吐、锁页量或文档召回率。
++
+ ### 排查专家权重锁页减少和传输变慢
+ 
+ 先核对同一模型、上下文、微批次、GPU 层数和加载模式。Windows 任务管理器的共享 GPU 内存是 WDDM 的统计，显示的容量上限也可能恰好是系统内存的一半。CUDA 注册映射成功后，驱动可能在 GPU 首次使用时才使页面驻留。启动时和发出一次请求后都看一次日志。
+ 
+ ```powershell
+ Get-ChildItem Env:GGML_CUDA_NO_PINNED,Env:GGML_CUDA_REGISTER_HOST -ErrorAction SilentlyContinue
+-Select-String -Path .\omen-v10.log -Pattern 'MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
++Select-String -Path .\omen-v10.log -Pattern 'Memory budget|MoE shared|MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
+ Select-String -Path .\omen-v10.log -Pattern 'MoE cache total|QSA pinned total|QSA tier total|eval time' | Select-Object -Last 12
+ ```
+ 
+ | 日志 | 如何判断 |
+ | --- | --- |
++| `Memory budget: pool=RAM` 或 `pool=VRAM` | `stage=fit` 为拟合值，`slack_mib` 是留足余量后的差额。`stage=register` 的 `allowance_mib` 是本次最多可新增的注册量。`stage=loaded` 给出加载后的可用量和各类缓冲区大小。`paged_kv_mib` 记录虚拟容量，实际驻留看 `QSA tier total`。 |
++| `MoE shared` | 看 `gpu_layers`、`host_layers`、`mixed_layers`、`gpu_mib` 和 `host_mib`。共享专家已在各池模型权重中统计。 |
+ | `MoE pin fit` | CUDA 自动适配的加载计划。`available_mib` 为可用物理内存，0 表示未知。`required_mib` 为尝试直接分配所需的估算总量。`host_buffers=0` 时检查 `GGML_CUDA_NO_PINNED`，`explicit_mode=1` 表示命令行已固定加载方式。 |
+ | `MoE pin: load_mode=...` | 按地址去重统计主存中的路由专家。`cuda_host_mib` 为实际分到 `CUDA_Host` 的权重，`registered_mib` 为本上下文成功原地注册的映射权重。二者相加后和 `host_experts_mib` 比较。`other_host_mib` 为剩余部分。它们不含 KV、工作区和其他模型权重。 |
+ | `cache=0`、`graph_layers=0` | 前者表示未创建专家缓存，`auto` 下也就没有专家缓存做映射注册。后者表示没有专家组能用图内查找。锁页不全、后端支持、CPU 分摊和模型布局均会影响它。非零仅表示具备条件，实际还取决于批次和算子。 |
+-| `reason=budget`、`registration_failed_or_disabled` | 原地注册已到预算，或驱动拒绝注册、注册被禁用。查看邻近的 CUDA 日志。Windows 单卡、32 GiB 主存、默认预留时，映射注册理论预算约 12 GiB，还受可用内存限制。直接分配 `CUDA_Host` 走另一条路径，驱动仍可能让部分缓冲区回退到普通内存。 |
++| `reason=budget`、`registration_failed_or_disabled` | 原地注册已到预算，或驱动拒绝注册、注册被禁用。查看邻近的 CUDA 日志。单卡 32 GiB 主存的旧策略映射上限约 12 GiB。新策略默认上限 18 GiB，另受可用内存、待分配工作集、预留和已有注册量约束。Windows 多卡还会按同后端设备数分摊注册上限。直接分配 `CUDA_Host` 走另一条路径，驱动仍可能让部分缓冲区回退到普通内存。 |
+ | `QSA pinned total` | 仅统计分层 K/V。默认 32 MiB，包含上传暂存区和 L2 行副本。`tier_off` 表示未开磁盘分层，`tier_unavailable` 表示没有可用的分层实例。此项为 0 仍可能有大量专家权重锁页。 |
+ 
+ **建议顺序**
+@@ -236,11 +260,14 @@
+ | `tier_prefetch` | 启用后台回迁和专家预留，锁页预算设为 0。 |
+ | `tier_v9` | V9 逐页读写，启用后台预取、专家预留和锁页缓存。 |
+ | `tier_v10` | 加入顺序写、按槽位合并读和 Windows 并发读取。 |
++| `tier_v10_legacy_budget` | 关闭双池管理，保留上一版分层、锁页及磁盘策略。 |
+ | `tier_v10_fullfit` | 分层和 KV 预算不变，仅恢复按完整 K/V 容量选择专家加载模式。 |
+ | `tier_v10_dio` | 显式使用 `-lm dio`。先确认主存充足。 |
+ | `tier_v10_mmap` | 在 V10 基础上改用只读文件映射，保持 CUDA 打包关闭。 |
+ | `tier_v10_pack` | 在 V10 普通文件读取基础上启用 CUDA 打包。 |
+ | `tier_pack` | 同时打开分段和 CUDA 打包，检查 `scatters` 及吞吐变化。 |
++
++用 `"-DPROFILES=tier_v10_legacy_budget;tier_v10"` 对照新旧预算。`cache.csv` 记录主存、第一张独显和共享专家数据，多卡明细在日志里。`-DMOE_PIN_MAX_MIB=16384` 可将新策略上限降至 16 GiB。
+ 
+ 对比锁页策略可将上面的配置换成 `"-DPROFILES=tier_v10_fullfit;tier_v10"`。查看 `cache.csv` 中的 `load_mode`、`cuda_host_mib`、`registered_mib`、`graph_layers`，再看 `rates.csv`。若两次加载模式和锁页量都相同，这个对照无法测出锁页收益。
+ 
+diff --git a/omen4/test-tier.cmake b/omen4/test-tier.cmake
+--- a/omen4/test-tier.cmake
++++ b/omen4/test-tier.cmake
+@@ -11,6 +11,7 @@
+ if(NOT EXISTS "${exe}" OR NOT EXISTS "${MODEL}")
+     message(FATAL_ERROR "Build test-llama-context and pass -DMODEL=<Qwen4Exp GGUF> and -DBIN_DIR=<build bin>.")
+ endif()
++set(ENV{LLAMA_MEMORY_BUDGET} 1)
+ set(ENV{LLAMA_KV_DISK_ENABLE} 1)
+ set(ENV{LLAMA_KV_DISK_CACHE_MIB} 0)
+ set(ENV{LLAMA_QSA_HOT_ROWS} 512)
+@@ -33,6 +34,9 @@
+     if(NOT rc STREQUAL "0" OR NOT log MATCHES "QSA tier total:")
+         message(FATAL_ERROR "${trial} failed to exercise QSA paging.\n${log}")
+     endif()
++    if(NOT log MATCHES "Memory budget: pool=RAM stage=loaded" OR NOT log MATCHES "MoE shared: layers=[1-9][0-9]* gpu_layers=0 host_layers=[1-9]")
++        message(FATAL_ERROR "${trial} missing host budget or shared expert placement.")
++    endif()
+     if(trial STREQUAL ram)
+         if(log MATCHES "write_bytes=[1-9]|read_bytes=[1-9]|blocked=1")
+             message(FATAL_ERROR "Unexpected disk access under zero reserve.")
+diff --git a/omen4/settings.cmake b/omen4/settings.cmake
+--- a/omen4/settings.cmake
++++ b/omen4/settings.cmake
+@@ -19,6 +19,12 @@
+ omen_default(KV_HOT_ROWS    0)
+ omen_default(KV_HOT_SPLIT   ON)
+ omen_default(KV_HOT_PACK    OFF)
++# Manage RAM and each discrete GPU separately. The pin cap applies to automatic choices.
++omen_default(MEMORY_BUDGET ON)
++omen_default(MOE_PIN_MAX_MIB 18432)
++if(NOT "${MEMORY_BUDGET}" MATCHES "^(ON|OFF|0|1)$")
++    message(FATAL_ERROR "MEMORY_BUDGET must be ON or OFF.")
++endif()
+ # Optional QSA paging. Zero cache cap follows available RAM.
+ omen_default(KV_DISK_ENABLE OFF)
+ omen_default(KV_DISK_PATH "")
+@@ -41,7 +47,7 @@
+ omen_default(KV_MOE_GUARD_MIB 512)
+ # compare.cmake uses --moe-cache-fit. Zero counts the full KV history when choosing the load mode.
+ omen_default(MOE_CACHE_FIT_KV_MIB 1024)
+-foreach(key IN ITEMS KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB MOE_CACHE_FIT_KV_MIB)
++foreach(key IN ITEMS KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB MOE_CACHE_FIT_KV_MIB MOE_PIN_MAX_MIB)
+     if(NOT "${${key}}" MATCHES "^(0|[1-9][0-9]*)$" OR ${key} GREATER 4294967295)
+         message(FATAL_ERROR "${key} must be a nonnegative integer within uint32 range.")
+     endif()
+diff --git a/omen4/check.cmake b/omen4/check.cmake
+--- a/omen4/check.cmake
++++ b/omen4/check.cmake
+@@ -8,7 +8,7 @@
+     set(server_env "${server_env}$env:${key} = '${escaped}'\n" PARENT_SCOPE)
+ endfunction()
+ 
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS COMPACT_ROWS MOE_LORA_SPLIT KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_MMAP)
++foreach(key IN ITEMS OPTIMIZE MEMORY_BUDGET QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS COMPACT_ROWS MOE_LORA_SPLIT KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_MMAP)
+     if(NOT "${${key}}" MATCHES "^(ON|OFF|0|1)$")
+         message(FATAL_ERROR "${key} must be ON or OFF.")
+     endif()
+@@ -19,6 +19,7 @@
+     endif()
+ endforeach()
+ if(NOT OPTIMIZE)
++    set(MEMORY_BUDGET 0)
+     set(QSA_DECODE 0)
+     set(QSA_BATCH 0)
+     set(POOL_FAST 0)
+@@ -114,7 +115,7 @@
+ omen_env(LLAMA_QSA_HOT_ROWS "${KV_HOT_ROWS}")
+ omen_env(LLAMA_QSA_HOT_SPLIT "${KV_HOT_SPLIT}")
+ omen_env(LLAMA_QSA_HOT_PACK "${KV_HOT_PACK}")
+-foreach(key IN ITEMS KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB)
++foreach(key IN ITEMS MEMORY_BUDGET MOE_PIN_MAX_MIB MOE_CACHE_FIT_KV_MIB KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB)
+     omen_env(LLAMA_${key} "${${key}}")
+ endforeach()
+ omen_env(LLAMA_QSA_LOG_EVERY "${QSA_LOG_EVERY}")
+@@ -177,7 +178,7 @@
+ file(MAKE_DIRECTORY "${results}")
+ message(STATUS "Local reports in ${results}")
+ set(config "")
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS CTX DEPTH)
++foreach(key IN ITEMS OPTIMIZE MEMORY_BUDGET QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB MOE_PIN_MAX_MIB MOE_CACHE_FIT_KV_MIB QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS CTX DEPTH)
+     string(APPEND config "${key}=${${key}}\n")
+ endforeach()
+ file(WRITE "${results}/settings.txt" "${config}")
+diff --git a/omen4/compare.cmake b/omen4/compare.cmake
+--- a/omen4/compare.cmake
++++ b/omen4/compare.cmake
+@@ -76,15 +76,26 @@
+ endif()
+ message(STATUS "Local logs and CSV in ${out}")
+ file(WRITE "${out}/rates.csv" "profile,context,prompt_tokens,prefill_tps,decode_runs,decode_tps\n")
+-file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms,ram_free_mib,vram_free_mib,budget_mib,resident_mib,cold_mib,file_mib,evictions,read_bytes,write_bytes,read_ms,write_ms,blocked,prefetch_bytes,promoted_bytes,useful_pages,unused_pages,discarded_pages,moe_pauses,prefetch_ms,prefetch_error,pinned_bytes,l2_hits,l2_fills,seeded_rows,pinned_upload_bytes,read_pages,read_runs,write_pages,write_calls,append_pages,append_calls,mmap_bytes,mmap_views,mmap_fallbacks,queue_peak,load_ms,index_layers,index_streams,index_cells,index_head_size,index_block,index_type,index_row_bytes,index_tensor_mib,index_cell_arrays_mib,load_mode,no_host,moe_cache_on,host_experts_mib,cuda_host_mib,registered_mib,other_host_mib,graph_layers,spillable_kv_mib,reserve_mib,required_mib,available_mib,host_buffers,explicit_mode\n")
++file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms,ram_free_mib,vram_free_mib,budget_mib,resident_mib,cold_mib,file_mib,evictions,read_bytes,write_bytes,read_ms,write_ms,blocked,prefetch_bytes,promoted_bytes,useful_pages,unused_pages,discarded_pages,moe_pauses,prefetch_ms,prefetch_error,pinned_bytes,l2_hits,l2_fills,seeded_rows,pinned_upload_bytes,read_pages,read_runs,write_pages,write_calls,append_pages,append_calls,mmap_bytes,mmap_views,mmap_fallbacks,queue_peak,load_ms,index_layers,index_streams,index_cells,index_head_size,index_block,index_type,index_row_bytes,index_tensor_mib,index_cell_arrays_mib,load_mode,no_host,moe_cache_on,host_experts_mib,cuda_host_mib,registered_mib,other_host_mib,graph_layers,spillable_kv_mib,reserve_mib,required_mib,available_mib,host_buffers,explicit_mode,memory_budget,pin_max_mib,ram_loaded_free_mib,ram_fixed_context_mib,ram_paged_kv_mib,ram_compute_mib,ram_kv_reserve_mib,vram_total_mib,vram_loaded_free_mib,vram_model_buffers_mib,vram_context_mib,vram_compute_mib,vram_reserve_mib,registration_allowance_mib,shared_layers,shared_gpu_layers,shared_host_layers,shared_mixed_layers,shared_other_layers,shared_gpu_mib,shared_host_mib,shared_other_mib\n")
+ 
+ function(cache_snapshot log profile)
+-    file(STRINGS "${log}" lines REGEX "QSA index:|QSA sample:|QSA hot total: hits=|QSA hot timing:|QSA tier total:|QSA disk I/O:|QSA prefetch:|QSA pinned total:|MoE cache total: hits=|MoE pin: load_mode=|MoE pin fit:")
++    file(STRINGS "${log}" lines REGEX "QSA index:|QSA sample:|QSA hot total: hits=|QSA hot timing:|QSA tier total:|QSA disk I/O:|QSA prefetch:|QSA pinned total:|MoE cache total: hits=|MoE pin: load_mode=|MoE pin fit:|MoE shared:|Memory budget:.*stage=(loaded|register)")
+     set(samples 0)
+     set(over 0)
+     foreach(line IN LISTS lines)
+-        if(line MATCHES "QSA index:")
++        if(line MATCHES "pool=RAM stage=loaded")
++            set(ram "${line}")
++        elseif(line MATCHES "pool=VRAM stage=loaded")
++            # Keep one row per profile. All GPUs are listed separately in the log.
++            if(NOT vram)
++                set(vram "${line}")
++            endif()
++        elseif(line MATCHES "pool=RAM stage=register")
++            set(registration "${line}")
++        elseif(line MATCHES "QSA index:")
+             set(idx "${line}")
++        elseif(line MATCHES "MoE shared:")
++            set(shared "${line}")
+         elseif(line MATCHES "MoE pin: load_mode=")
+             set(pin_info "${line}")
+         elseif(line MATCHES "MoE pin fit:")
+@@ -144,6 +155,25 @@
+         string(REGEX MATCH " ${key}=([0-9]+)" field "${pin_fit}")
+         string(APPEND row ",${CMAKE_MATCH_1}")
+     endforeach()
++    string(APPEND row ",$ENV{LLAMA_MEMORY_BUDGET}")
++    foreach(source IN ITEMS ram vram registration shared)
++        if(source STREQUAL "ram")
++            set(keys pin_max_mib free_mib fixed_context_mib paged_kv_mib compute_mib kv_reserve_mib)
++        elseif(source STREQUAL "vram")
++            set(keys total_mib free_mib model_buffers_mib context_mib compute_mib reserve_mib)
++        elseif(source STREQUAL "shared")
++            set(keys layers gpu_layers host_layers mixed_layers other_layers gpu_mib host_mib other_mib)
++        else()
++            set(keys allowance_mib)
++        endif()
++        foreach(key IN LISTS keys)
++            string(REGEX MATCH " ${key}=([0-9.]+)" field "${${source}}")
++            string(APPEND row ",${CMAKE_MATCH_1}")
++        endforeach()
++    endforeach()
++    if(shared)
++        message(STATUS "${shared}")
++    endif()
+     if(pin_info)
+         message(STATUS "${pin_info}")
+     endif()
+@@ -164,7 +194,7 @@
+ set(run 0)
+ foreach(profile IN LISTS PROFILES)
+     math(EXPR run "${run} + 1")
+-    if(NOT profile MATCHES "^(previous|current|share0|short|pascal_off|cache_off|tier|tier_off|tier_v6|tier_pack|tier_disk|tier_prefetch|tier_v9|tier_v10|tier_v10_fullfit|tier_v10_dio|tier_v10_mmap|tier_v10_pack|ub128|split_off|compact_off)$")
++    if(NOT profile MATCHES "^(previous|current|share0|short|pascal_off|cache_off|tier|tier_off|tier_v6|tier_pack|tier_disk|tier_prefetch|tier_v9|tier_v10|tier_v10_legacy_budget|tier_v10_fullfit|tier_v10_dio|tier_v10_mmap|tier_v10_pack|ub128|split_off|compact_off)$")
+         message(FATAL_ERROR "Unknown profile '${profile}'")
+     endif()
+     set(ctx "${CTX}")
+@@ -173,6 +203,12 @@
+     if(MOE_CACHE_MIB GREATER 0)
+         list(APPEND opts --moe-cache-mib "${MOE_CACHE_MIB}")
+     endif()
++    if(MEMORY_BUDGET AND NOT profile STREQUAL tier_v10_legacy_budget)
++        set(ENV{LLAMA_MEMORY_BUDGET} 1)
++    else()
++        set(ENV{LLAMA_MEMORY_BUDGET} 0)
++    endif()
++    set(ENV{LLAMA_MOE_PIN_MAX_MIB} "${MOE_PIN_MAX_MIB}")
+     set(ENV{LLAMA_MOE_CACHE_FIT_KV_MIB} "${MOE_CACHE_FIT_KV_MIB}")
+     if(profile STREQUAL tier_v10_fullfit)
+         set(ENV{LLAMA_MOE_CACHE_FIT_KV_MIB} 0)
+@@ -199,7 +235,7 @@
+         if(NOT profile STREQUAL tier_off)
+             set(ENV{LLAMA_QSA_HOT_ROWS} "${KV_HOT_ROWS}")
+         endif()
+-        if(profile MATCHES "^(tier_disk|tier_prefetch|tier_v9|tier_v10|tier_v10_fullfit|tier_v10_dio|tier_v10_mmap|tier_v10_pack)$")
++        if(profile MATCHES "^(tier_disk|tier_prefetch|tier_v9|tier_v10|tier_v10_legacy_budget|tier_v10_fullfit|tier_v10_dio|tier_v10_mmap|tier_v10_pack)$")
+             set(ENV{LLAMA_KV_DISK_ENABLE} 1)
+             set(ENV{LLAMA_KV_PREFETCH_MIB_S} 0)
+             set(ENV{LLAMA_KV_PINNED_MIB} 0)
+@@ -241,7 +277,7 @@
+     elseif(profile STREQUAL ub128)
+         list(APPEND opts -b 512 -ub 128)
+     endif()
+-    message(STATUS "${profile} ctx=${ctx} cpu_share=${share} hot=$ENV{LLAMA_QSA_HOT_ROWS} split=$ENV{LLAMA_QSA_HOT_SPLIT} pack=$ENV{LLAMA_QSA_HOT_PACK}")
++    message(STATUS "${profile} ctx=${ctx} budget=$ENV{LLAMA_MEMORY_BUDGET} cpu_share=${share} hot=$ENV{LLAMA_QSA_HOT_ROWS} split=$ENV{LLAMA_QSA_HOT_SPLIT} pack=$ENV{LLAMA_QSA_HOT_PACK}")
+     set(log "${out}/${run}-${profile}.log")
+     execute_process(COMMAND "${exe}" -m "${MODEL}" --lora "${LORA}" -ctk q4_0 -ctv q4_0
+         -fa on -t "${THREADS}" -c "${ctx}" -ngl "${LAYERS}" -ot ".ffn_.*_exps.=CPU"
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -168,6 +168,39 @@
+     /*.name             =*/ "direct depthwise conv",
+     /*.n_tokens_per_seq =*/ 1,
+ };
++
++static void log_memory_pools(const llama_model & model, const llama_memory_breakdown & buffers, size_t paged, size_t mapped) {
++    const auto & budget = model.hparams.budget;
++    constexpr double mib = 1024.0*1024;
++    if (!budget.enabled) {
++        LLAMA_LOG_INFO("Memory budget: mode=legacy\n");
++        return;
++    }
++
++    llama_memory_breakdown_data host;
++    std::map<ggml_backend_dev_t, llama_memory_breakdown_data> devices;
++    for (const auto & [buft, data] : buffers) {
++        auto * dev = ggml_backend_buft_get_device(buft);
++        auto & pool = !dev || ggml_backend_buft_is_host(buft) || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host : devices[dev];
++        pool.model   += data.model;
++        pool.context += data.context;
++        pool.compute += data.compute;
++    }
++    // Mappings and virtual K/V are logical sizes. Use OS counters for remaining room.
++    LLAMA_LOG_INFO("Memory budget: pool=RAM stage=loaded free_mib=%.1f model_buffers_mib=%.1f fixed_context_mib=%.1f paged_kv_mib=%.1f compute_mib=%.1f kv_reserve_mib=%.1f pin_max_mib=%u\n",
++            llama_get_memory_available()/mib, host.model/mib, budget.remaining(host.context, paged)/mib, paged/mib,
++            host.compute/mib, budget.host_reserve(mapped)/mib, budget.moe_pin_max_mib);
++    for (const auto & device : model.devices) {
++        if (ggml_backend_dev_type(device.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++            continue;
++        }
++        size_t free = 0, total = 0;
++        ggml_backend_dev_memory(device.dev, &free, &total);
++        const auto & pool = devices[device.dev];
++        LLAMA_LOG_INFO("Memory budget: pool=VRAM stage=loaded device=%s total_mib=%.1f free_mib=%.1f model_buffers_mib=%.1f context_mib=%.1f compute_mib=%.1f reserve_mib=%.1f\n",
++                ggml_backend_dev_name(device.dev), total/mib, free/mib, pool.model/mib, pool.context/mib, pool.compute/mib, budget.device_margin(device.fit_target)/mib);
++    }
++}
+ 
+ llama_context::llama_context(
+         const llama_model & model,
+@@ -646,8 +679,10 @@
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+ 
++        auto * tier_kv = hparams.qsa_disk && memory ? static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn() : nullptr;
++        const size_t paged = tier_kv ? tier_kv->get_paged_bytes() : 0;
+         if (cparams.moe_cache_size > 0) {
+-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
++            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, paged);
+         } else if (llama_moe_cache::required(model)) {
+             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+         }
+@@ -657,13 +692,15 @@
+         if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+             llama_moe_cache::log_pins(model, moe_cache.get());
+             const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+-            auto * tier = hparams.qsa_disk && memory ? static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn()->get_tier() : nullptr;
++            auto * tier = tier_kv ? tier_kv->get_tier() : nullptr;
+             if (tier && !rows) {
+                 throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
+             }
++            const size_t mapped = moe_cache ? moe_cache->unpinned_mapped_bytes() : 0;
+             if (tier && moe_cache) {
+-                tier->set_moe(moe_cache->unpinned_mapped_bytes());
+-            }
++                tier->set_moe(mapped);
++            }
++            log_memory_pools(model, memory_breakdown(), paged, mapped);
+             LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+                     llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+                     rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+@@ -4682,6 +4719,9 @@
+ 
+ llama_memory_breakdown llama_context::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
++    if (model.hparams.budget.enabled) {
++        ret[ggml_backend_cpu_buffer_type()].budget = model.hparams.budget;
++    }
+     for (const auto & [buft, size] : model.memory_breakdown()) {
+         ret[buft].model += size;
+     }
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama.h"
++#include "llama-memory-budget.h"
+ 
+ #include <array>
+ #include <bitset>
+@@ -374,13 +375,8 @@
+     uint32_t qsa_disk_batch_kib = 256;
+     uint32_t qsa_disk_queue_depth = 4;
+     bool qsa_disk_mmap = false;
+-    uint32_t qsa_ram_reserve_mib = 0;
+-    uint32_t qsa_vram_reserve_mib = 0;
+-    uint32_t qsa_ram_limit_mib = 0;
++    llama_memory_budget budget;
+     uint32_t qsa_prefetch_mib_s = 0;
+-    uint32_t qsa_pinned_mib = 0;
+-    uint32_t qsa_moe_guard_mib = 0;
+-    uint32_t qsa_fit_kv_mib = 0;
+     uint32_t qsa_log_every = 0;
+     bool qsa_hot_split = false;
+     bool qsa_hot_pack = false;
+diff --git a/src/llama-kv-tier.cpp b/src/llama-kv-tier.cpp
+--- a/src/llama-kv-tier.cpp
++++ b/src/llama-kv-tier.cpp
+@@ -341,6 +341,7 @@
+     struct device {
+         ggml_backend_dev_t dev;
+         size_t row_bytes;
++        size_t fit_target;
+     };
+     std::vector<device> devices;
+     uint32_t last_row = 0;
+@@ -351,13 +352,13 @@
+     bool stop = false, resetting = false, cancelled = false, prefetch_error = false, computing = false;
+     page * pending = nullptr;
+     std::vector<char> scratch;
+-    size_t moe_guard = 0;
++    size_t mapped_experts = 0;
+     const char * pin_state = "";
+     uint64_t promoted = 0, useful = 0, unused = 0, discarded = 0, throttled = 0;
+     int64_t prefetch_us = 0, activity = 0;
+ 
+     size_t reserve() const {
+-        return size_t(hp.qsa_ram_reserve_mib)*mib + moe_guard;
++        return hp.budget.host_reserve(mapped_experts);
+     }
+ 
+     explicit impl(const llama_hparams & hp) : hp(hp) {
+@@ -670,17 +671,9 @@
+ 
+     void sample(size_t available) {
+         ram_free = available;
+-        const size_t margin = reserve();
+-        const size_t limit = hp.qsa_ram_limit_mib ? std::min(bytes, size_t(hp.qsa_ram_limit_mib)*mib) : bytes;
+-        if (!ram_free) {
+-            budget = budget ? std::min(budget, limit) : limit;
+-        } else if (ram_free < margin) {
+-            budget = resident - std::min(resident, margin - ram_free);
+-        } else if (!cold || ram_free > margin + 128*mib) {
+-            budget = resident + (ram_free - margin);
+-        }
++        const size_t target = hp.budget.pageable(ram_free, reserve(), resident, budget, bytes, cold != 0);
+         // Keep a current write page per tensor, even in severe pressure.
+-        budget = std::max(tensors.size()*unit, std::min(budget, limit)/unit*unit);
++        budget = std::max(tensors.size()*unit, target/unit*unit);
+     }
+ 
+     page * candidate(bool active) const {
+@@ -706,20 +699,20 @@
+             if (stop || resetting || !cold || failed || exposed || blocked || prefetch_error) {
+                 continue;
+             }
+-            if (hp.qsa_ram_limit_mib && resident + unit > size_t(hp.qsa_ram_limit_mib)*mib) {
++            if (hp.budget.ram_limit_mib && resident + unit > llama_memory_budget::bytes(hp.budget.ram_limit_mib)) {
+                 continue;
+             }
+             lock.unlock();
+             const size_t available = llama_get_memory_available();
+             lock.lock();
+-            if (stop || resetting || !cold || !available || available <= reserve() + 128*mib) {
++            if (stop || resetting || !cold || !available || available <= llama_memory_budget::add(reserve(), llama_memory_budget::growth_margin)) {
+                 continue;
+             }
+             sample(available);
+             const bool active = computing || ggml_time_us() - activity < 250000;
+-            const size_t rate = size_t(hp.qsa_prefetch_mib_s)*mib;
++            const size_t rate = llama_memory_budget::bytes(hp.qsa_prefetch_mib_s);
+             // No accumulated credit. Leave bandwidth for inference and the expert reader.
+-            size_t credit = std::min({ available - reserve() - 128*mib, rate/(active ? 80 : 20), 8*mib });
++            size_t credit = std::min({ available - reserve() - llama_memory_budget::growth_margin, rate/(active ? 80 : 20), 8*mib });
+             while (!stop && !resetting && !failed && !exposed && !blocked && credit >= unit && resident + unit <= budget && cold) {
+                 if (!active && (computing || ggml_time_us() - activity < 250000)) {
+                     break;
+@@ -799,7 +792,7 @@
+     LLAMA_LOG_INFO("QSA I/O: batch_pages=%zu queue_depth=%zu mmap=%d\n",
+             p->batch_pages, p->file.queue_depth(), (int) hp.qsa_disk_mmap);
+     LLAMA_LOG_INFO("QSA tier: prefetch=%u MiB/s pinned_limit=%u MiB moe_guard_limit=%u MiB\n",
+-            hp.qsa_prefetch_mib_s, hp.qsa_pinned_mib, hp.qsa_moe_guard_mib);
++            hp.qsa_prefetch_mib_s, hp.budget.pinned_mib, hp.budget.moe_guard_mib);
+ #ifdef _WIN32
+     p->base = (char *) VirtualAlloc(nullptr, p->bytes, MEM_RESERVE, PAGE_READWRITE);
+ #else
+@@ -816,7 +809,7 @@
+         throw std::runtime_error("failed to reserve address space for QSA KV");
+     }
+     LLAMA_LOG_INFO("QSA tier: virtual=%.2f MiB page=%zu RAM_reserve=%u MiB VRAM_reserve=%u MiB RAM_cap=%u MiB (0=auto)\n",
+-            p->bytes/double(mib), p->unit, hp.qsa_ram_reserve_mib, hp.qsa_vram_reserve_mib, hp.qsa_ram_limit_mib);
++            p->bytes/double(mib), p->unit, hp.budget.ram_reserve_mib, hp.budget.vram_reserve_mib, hp.budget.ram_limit_mib);
+ }
+ 
+ llama_kv_tier::~llama_kv_tier() = default;
+@@ -862,9 +855,9 @@
+     }
+ }
+ 
+-void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row) {
++void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row, size_t fit_target) {
+     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+-        p->devices.push_back({ dev, bytes_per_row });
++        p->devices.push_back({ dev, bytes_per_row, fit_target });
+     }
+ }
+ 
+@@ -877,19 +870,15 @@
+     for (auto & device : p->devices) {
+         size_t avail = 0, total = 0;
+         ggml_backend_dev_memory(device.dev, &avail, &total);
+-        p->vram_free += avail;
+-        if (!total) {
+-            capacity = std::min(capacity, initial ? requested : current);
+-            continue;
+-        }
+-        const size_t reserve = size_t(p->hp.qsa_vram_reserve_mib)*mib + (!current && p->hp.qsa_hot_pack ? 4*mib : 0);
+-        const size_t reusable = avail + current*device.row_bytes;
+-        const size_t rows = reusable > reserve ? (reusable - reserve)/device.row_bytes : 0;
+-        // Require extra headroom to grow again after a reduction.
+-        if (!initial && rows > current && avail < reserve + 128*mib + (requested - current)*device.row_bytes) {
+-            capacity = std::min(capacity, current);
+-        }
+-        capacity = (uint32_t) std::min<size_t>(capacity, rows/256*256);
++        p->vram_free = llama_memory_budget::add(p->vram_free, avail);
++        const auto & policy = p->hp.budget;
++        const uint32_t rows = total ? policy.hot_rows(avail, device.row_bytes, current, requested, initial, p->hp.qsa_hot_pack, device.fit_target) :
++                (initial && !policy.enabled ? requested : current);
++        capacity = std::min(capacity, rows);
++        if (policy.enabled && (initial || rows < current)) {
++            LLAMA_LOG_INFO("Memory budget: pool=VRAM stage=kv device=%s free_mib=%.1f reserve_mib=%.1f row_bytes=%zu possible_rows=%u\n",
++                    ggml_backend_dev_name(device.dev), avail/double(mib), policy.device_margin(device.fit_target)/double(mib), device.row_bytes, rows);
++        }
+     }
+     if (initial || capacity != current) {
+         LLAMA_LOG_INFO("QSA tier: VRAM free=%.1f MiB hot_rows=%u/%u previous=%u\n",
+@@ -900,37 +889,35 @@
+ 
+ void llama_kv_tier::set_moe(size_t mapped_bytes) {
+     std::lock_guard<std::mutex> lock(p->mutex);
+-    p->moe_guard = std::min(mapped_bytes, size_t(p->hp.qsa_moe_guard_mib)*mib);
++    p->mapped_experts = mapped_bytes;
+     LLAMA_LOG_INFO("QSA tier: unpinned_experts=%.1f MiB extra_ram_guard=%.1f MiB\n",
+-            mapped_bytes/double(mib), p->moe_guard/double(mib));
++            mapped_bytes/double(mib), (p->reserve() - llama_memory_budget::bytes(p->hp.budget.ram_reserve_mib))/double(mib));
+ }
+ 
+ void llama_kv_tier::estimate_pin_budget(const llama_hparams & hp, size_t paged_bytes, llama_memory_breakdown_data & host) {
+-    if (!hp.qsa_fit_kv_mib || !paged_bytes) {
++    if (!hp.budget.fit_kv_mib || !paged_bytes) {
+         return;
+     }
+     // Only the disk-backed K/V above the working set may leave RAM. The index stays resident.
+-    const uint64_t keep = uint64_t(hp.qsa_fit_kv_mib)*mib;
+-    const uint64_t reserve = (uint64_t(std::max(4096u, hp.qsa_ram_reserve_mib)) + hp.qsa_moe_guard_mib + hp.qsa_pinned_mib + 128)*mib;
+-    host.context_spillable = paged_bytes > keep ? size_t(paged_bytes - keep) : 0;
+-    host.pin_reserve = size_t(std::min<uint64_t>(reserve, SIZE_MAX));
++    host.context_spillable = hp.budget.spillable(paged_bytes);
++    host.pin_reserve = hp.budget.host_margin(true);
+ }
+ 
+ size_t llama_kv_tier::pinned_budget(size_t allocated, bool has_hot) {
+     if (p->steps % 16 != 0) {
+         return allocated;
+     }
+-    const size_t requested = size_t(p->hp.qsa_pinned_mib)*mib;
+-    const size_t threshold = p->reserve() + 128*mib + requested;
++    const size_t requested = llama_memory_budget::bytes(p->hp.budget.pinned_mib);
++    const size_t threshold = p->hp.budget.pin_threshold(p->reserve());
+     const size_t available = requested && !p->devices.empty() ? llama_get_memory_available() : 0;
+     auto decision = [&](const char * state, size_t budget) {
+         if (std::strcmp(state, p->pin_state) != 0) {
+             p->pin_state = state;
+             if (available) {
+                 LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u available_mib=%.1f reserve_mib=%.1f start_mib=%.1f\n",
+-                        state, p->hp.qsa_pinned_mib, available/double(mib), p->reserve()/double(mib), threshold/double(mib));
++                        state, p->hp.budget.pinned_mib, available/double(mib), p->reserve()/double(mib), threshold/double(mib));
+             } else {
+-                LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u\n", state, p->hp.qsa_pinned_mib);
++                LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u\n", state, p->hp.budget.pinned_mib);
+             }
+         }
+         return budget;
+@@ -974,7 +961,7 @@
+ }
+ 
+ void llama_kv_tier::remember_layer(uint32_t il, const ggml_tensor * k, const ggml_tensor * v) {
+-    if (p->hp.qsa_prefetch_mib_s || p->hp.qsa_pinned_mib) {
++    if (p->hp.qsa_prefetch_mib_s || p->hp.budget.pinned_mib) {
+         p->selections.push_back({il, k, v, {}});
+         p->selections.back().ids.reserve(4096);
+     }
+diff --git a/src/llama-kv-tier.h b/src/llama-kv-tier.h
+--- a/src/llama-kv-tier.h
++++ b/src/llama-kv-tier.h
+@@ -21,7 +21,7 @@
+     void trim();
+     void log() const;
+ 
+-    void track(ggml_backend_dev_t dev, size_t bytes_per_row);
++    void track(ggml_backend_dev_t dev, size_t bytes_per_row, size_t fit_target = 0);
+     uint32_t hot_rows(uint32_t current, uint32_t requested, bool initial);
+     bool begin(const std::vector<uint32_t> & ids, bool computing = true);
+     bool finish();
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -412,7 +412,8 @@
+             }
+         }
+         for (auto & [dev, bytes] : row_bytes) {
+-            tier->track(dev, bytes);
++            const auto it = std::find_if(model.devices.begin(), model.devices.end(), [target = dev](const llama_device & d) { return d.dev == target; });
++            tier->track(dev, bytes, it == model.devices.end() ? 0 : it->fit_target);
+         }
+         hot_model = &model;
+         capacity = tier->hot_rows(0, capacity, true);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -110,6 +110,14 @@
+         if (disk > 1) {
+             throw std::invalid_argument("LLAMA_KV_DISK_ENABLE must be 0 or 1");
+         }
++        const uint32_t manage = qwen4exp_retrieval_param("LLAMA_MEMORY_BUDGET", 1);
++        if (manage > 1) {
++            throw std::invalid_argument("LLAMA_MEMORY_BUDGET must be 0 or 1");
++        }
++        hparams.budget.enabled = manage != 0;
++        if (manage) {
++            hparams.budget.moe_pin_max_mib = qwen4exp_retrieval_param("LLAMA_MOE_PIN_MAX_MIB", 18432);
++        }
+         hparams.qsa_disk = disk && hparams.indexer_kpool;
+         if (hparams.qsa_disk) {
+             hparams.qsa_disk_batch_kib   = qwen4exp_retrieval_param("LLAMA_KV_DISK_BATCH_KIB", 256);
+@@ -119,13 +127,13 @@
+                 throw std::invalid_argument("LLAMA_KV_DISK_BATCH_KIB must be 0..4096, LLAMA_KV_DISK_QUEUE_DEPTH 1..16 and LLAMA_KV_DISK_MMAP 0 or 1");
+             }
+             hparams.qsa_disk_mmap = mapped != 0;
+-            hparams.qsa_ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
+-            hparams.qsa_vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
+-            hparams.qsa_ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
+-            hparams.qsa_prefetch_mib_s   = qwen4exp_retrieval_param("LLAMA_KV_PREFETCH_MIB_S", 32);
+-            hparams.qsa_pinned_mib       = qwen4exp_retrieval_param("LLAMA_KV_PINNED_MIB", 32);
+-            hparams.qsa_moe_guard_mib    = qwen4exp_retrieval_param("LLAMA_KV_MOE_GUARD_MIB", 512);
+-            hparams.qsa_fit_kv_mib       = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_FIT_KV_MIB", 1024);
++            hparams.budget.ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
++            hparams.budget.vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
++            hparams.budget.ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
++            hparams.qsa_prefetch_mib_s      = qwen4exp_retrieval_param("LLAMA_KV_PREFETCH_MIB_S", 32);
++            hparams.budget.pinned_mib       = qwen4exp_retrieval_param("LLAMA_KV_PINNED_MIB", 32);
++            hparams.budget.moe_guard_mib    = qwen4exp_retrieval_param("LLAMA_KV_MOE_GUARD_MIB", 512);
++            hparams.budget.fit_kv_mib       = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_FIT_KV_MIB", 1024);
+         }
+         hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS", hparams.qsa_disk ? 16640 : 0);
+         if (hparams.qsa_disk && !hparams.qsa_hot_rows) {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -908,9 +908,9 @@
+         return ptrs.empty();
+     }
+ 
+-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
++    // Share registrations across contexts. Only auto mode can register mmap ranges.
+     // returns the bytes newly pinned by this call
+-    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
++    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings, size_t paged_bytes) {
+         // -lm mmap and --no-host keep the weights pageable
+         if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
+             return 0;
+@@ -960,29 +960,25 @@
+             return 0;
+         }
+ 
+-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+-        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
+-        size_t ram_free;
+-        size_t ram_total;
++        const auto & budget = model.hparams.budget;
++        size_t ram_free = 0, ram_total = 0;
+         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+-        size_t margin = 4ull*1024*1024*1024;
+-        if (model.hparams.qsa_disk && model.hparams.qsa_moe_guard_mib) {
+-            margin = std::max(margin, size_t(model.hparams.qsa_ram_reserve_mib)*1024*1024);
+-        }
+-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
++        if (budget.enabled) {
++            ram_free = llama_moe_cache_mem_available();
++        }
++        size_t n_dev = 1;
+ #ifdef _WIN32
+-        size_t n_dev = 0;
+-        for (const auto & d : model.devices) {
+-            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+-                n_dev++;
+-            }
+-        }
+-        if (n_dev > 1) {
+-            budget /= n_dev;
+-        }
++        // WDDM maps each registered range on every initialized GPU of this backend.
++        n_dev = std::count_if(model.devices.begin(), model.devices.end(), [reg](const llama_device & d) {
++            return ggml_backend_dev_backend_reg(d.dev) == reg;
++        });
+ #endif
+-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
++        const size_t rem = budget.registration(ram_total, ram_free, tab.total_bytes, n_dev, paged_bytes);
++        if (budget.enabled) {
++            LLAMA_LOG_INFO("Memory budget: pool=RAM stage=register total_mib=%.1f free_mib=%.1f registered_mib=%.1f pending_mib=%.1f allowance_mib=%.1f devices=%zu\n",
++                    ram_total/1048576.0, ram_free/1048576.0, tab.total_bytes/1048576.0,
++                    budget.pending_host(paged_bytes)/1048576.0, rem/1048576.0, n_dev);
++        }
+ 
+         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
+         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
+@@ -1232,7 +1228,7 @@
+ 
+     int32_t n_layer_main = 0; // without the nextn layers
+ 
+-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
++    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+             n_layer_main((int32_t) model.hparams.n_layer()) {
+         time_lookups = model.hparams.qsa_log_every != 0;
+@@ -1597,7 +1593,7 @@
+             const size_t mem_before = llama_moe_cache_mem_available();
+             size_t newly_pinned = 0;
+             for (const auto & [reg, experts] : reg_experts) {
+-                newly_pinned += pins.pin(model, reg, experts, mappings);
++                newly_pinned += pins.pin(model, reg, experts, mappings, paged_bytes);
+             }
+ 
+             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
+@@ -3020,13 +3016,60 @@
+     }
+ };
+ 
+-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
++llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
++    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, paged_bytes)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+ 
++// Shared experts follow ordinary layer placement. Count their buffers separately from the routed cache.
++static void log_shared_experts(const llama_model & model) {
++    size_t layers = 0, gpu_layers = 0, host_layers = 0, mixed_layers = 0, other_layers = 0;
++    size_t gpu_bytes = 0, host_bytes = 0, other_bytes = 0;
++    std::unordered_set<const void *> counted;
++    for (const auto & layer : model.layers) {
++        bool gpu = false, host = false, other = false;
++        for (const auto * t : { layer.ffn_gate_inp_shexp, layer.ffn_gate_shexp, layer.ffn_up_shexp, layer.ffn_down_shexp }) {
++            if (!t) {
++                continue;
++            }
++            if (!t->buffer || !t->data) {
++                other = true;
++                continue;
++            }
++            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++            const size_t bytes = counted.insert(t->data).second ? ggml_nbytes(t) : 0;
++            if (ggml_backend_buffer_is_host(t->buffer) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
++                host = true;
++                host_bytes += bytes;
++            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                gpu = true;
++                gpu_bytes += bytes;
++            } else {
++                other = true;
++                other_bytes += bytes;
++            }
++        }
++        if (!gpu && !host && !other) {
++            continue;
++        }
++        ++layers;
++        if (int(gpu) + int(host) + int(other) > 1) {
++            ++mixed_layers;
++        } else if (gpu) {
++            ++gpu_layers;
++        } else if (host) {
++            ++host_layers;
++        } else {
++            ++other_layers;
++        }
++    }
++    LLAMA_LOG_INFO("MoE shared: layers=%zu gpu_layers=%zu host_layers=%zu mixed_layers=%zu other_layers=%zu gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
++            layers, gpu_layers, host_layers, mixed_layers, other_layers, gpu_bytes/1048576.0, host_bytes/1048576.0, other_bytes/1048576.0);
++}
++
+ void llama_moe_cache::log_pins(const llama_model & model, const llama_moe_cache * cache) {
++    log_shared_experts(model);
+     size_t host = 0, registered = 0, cuda_host = 0, graph_layers = 0;
+     std::unordered_set<const void *> counted;
+     for (const auto & layer : model.layers) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -58,7 +58,7 @@
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
+-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
++    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes = 0);
+     ~llama_moe_cache();
+ 
+     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+diff --git a/tests/test-kv-tier.cpp b/tests/test-kv-tier.cpp
+--- a/tests/test-kv-tier.cpp
++++ b/tests/test-kv-tier.cpp
+@@ -45,26 +45,105 @@
+     return std::strtod(snapshot.c_str() + i + std::strlen(key), nullptr);
+ }
+ 
++static void test_memory_budget() {
++    llama_hparams hp = {};
++    auto & b = hp.budget;
++    b.enabled = true;
++    b.ram_reserve_mib = 4096;
++    b.vram_reserve_mib = 512;
++    b.moe_guard_mib = 512;
++    b.pinned_mib = 32;
++    b.fit_kv_mib = 1024;
++    GGML_ASSERT(b.add(SIZE_MAX, 1) == SIZE_MAX);
++    GGML_ASSERT(b.capacity(SIZE_MAX, 0, 1) == SIZE_MAX);
++    GGML_ASSERT(b.capacity(1, 9, 2) == 0);
++    GGML_ASSERT(b.device_margin(128*mib) == 512*mib);
++    GGML_ASSERT(b.device_margin(1024*mib) == 1024*mib);
++#if SIZE_MAX > UINT32_MAX
++    const size_t weights = 18432*mib, total = 32768*mib;
++    const auto plan = b.plan_host(weights, 7255*mib, 160*mib, 4736*mib, 4768*mib, false);
++    GGML_ASSERT(plan.required == 25879*mib && plan.spillable == 4736*mib);
++    const auto draft = b.plan_host(weights, 7255*mib, 160*mib, 4736*mib, 4768*mib, true);
++    GGML_ASSERT(draft.required == (18432 + 7255 + 160 + 4096)*mib && draft.spillable == 0);
++    GGML_ASSERT(b.device_room(4096*mib, 2048*mib, 1024*mib, 0, 0) == 960*mib);
++    GGML_ASSERT(b.device_room(4096*mib, 2048*mib, 1024*mib, 1024*mib, 0) == -64*int64_t(mib));
++    b.pending_compute = 160*mib;
++    GGML_ASSERT(b.allow_direct(weights, 25879*mib, 25879*mib));
++    GGML_ASSERT(!b.allow_direct(weights, 25879*mib, 25878*mib));
++    GGML_ASSERT(!b.allow_direct(weights + 1, 25879*mib, total));
++    GGML_ASSERT(!b.allow_direct(weights, weights, 0));
++    GGML_ASSERT(b.registration(total, 25000*mib, 0, 1, 5760*mib) == weights);
++    GGML_ASSERT(b.registration(total, 25000*mib, 32*mib, 2, 5760*mib) == weights/2 - 32*mib);
++    GGML_ASSERT(b.registration(total, 16000*mib, 0, 1, 5760*mib) == (16000 - 4768 - 160 - 1024)*mib);
++    GGML_ASSERT(b.registration(total, 5000*mib, 0, 1, 5760*mib) == 0);
++    GGML_ASSERT(b.registration(total, 0, 0, 1, 0) == 0);
++    GGML_ASSERT(b.registration(0, total, 0, 1, 0) == 0);
++    b.moe_pin_max_mib = 0;
++    GGML_ASSERT(b.registration(total, total, 0, 1, 0) == 0 && !b.allow_direct(weights, weights, total));
++    b.enabled = false;
++    GGML_ASSERT(b.registration(total, total, 0, 1, 0) == 12288*mib);
++    GGML_ASSERT(b.allow_direct(weights, weights, total));
++    GGML_ASSERT(b.device_margin(128*mib) == 128*mib);
++    b.enabled = true;
++#endif
++    // The free counter excludes live pages. Reclaim only the shortfall.
++    GGML_ASSERT(b.pageable(400*mib, 512*mib, 256*mib, 1024*mib, 2048*mib, true) == 144*mib);
++    GGML_ASSERT(b.pageable(512*mib, 512*mib, 256*mib, 1024*mib, 2048*mib, true) == 256*mib);
++    GGML_ASSERT(b.pageable(1024*mib, 512*mib, 256*mib, 0, 2048*mib, true) == 768*mib);
++    GGML_ASSERT(b.pageable(0, 512*mib, 0, 0, 2048*mib, false) == 1024*mib);
++    b.ram_limit_mib = 96;
++    GGML_ASSERT(b.pageable(1024*mib, 512*mib, 256*mib, 0, 2048*mib, true) == 96*mib);
++
++    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
++    ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 256);
++    llama_kv_tier tier(ctx.get(), hp);
++    size_t free_mib[] = { 2048, 1152 };
++    ggml_backend_device devices[2] = {};
++    for (int i = 0; i < 2; ++i) {
++        auto & dev = devices[i];
++        dev.context = &free_mib[i];
++        dev.iface.get_name = [](ggml_backend_dev_t) { return "Mock"; };
++        dev.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
++        dev.iface.get_memory = [](ggml_backend_dev_t d, size_t * free, size_t * total) {
++            *free = *static_cast<size_t *>(d->context)*mib;
++            *total = 3072*mib;
++        };
++        tier.track(&dev, mib/4, i ? 1024*mib : 0);
++    }
++    available = 1;
++    GGML_ASSERT(tier.hot_rows(0, 1024, true) == 512);
++    available = 2048*mib;
++    GGML_ASSERT(tier.hot_rows(0, 1024, true) == 512);
++    free_mib[1] = 960;
++    GGML_ASSERT(tier.hot_rows(512, 1024, false) == 256);
++    free_mib[1] = 0;
++    GGML_ASSERT(tier.hot_rows(256, 1024, false) == 0);
++    free_mib[1] = 1407;
++    GGML_ASSERT(tier.hot_rows(0, 1024, false) == 0);
++    free_mib[1] = 1408;
++    GGML_ASSERT(tier.hot_rows(0, 1024, false) == 1024);
++}
++
+ static void test_pin_budget() {
+     llama_hparams hp = {};
+-    hp.qsa_ram_reserve_mib = 1024;
+-    hp.qsa_moe_guard_mib = 512;
+-    hp.qsa_pinned_mib = 32;
++    hp.budget.ram_reserve_mib = 1024;
++    hp.budget.moe_guard_mib = 512;
++    hp.budget.pinned_mib = 32;
+ #if SIZE_MAX > UINT32_MAX
+     llama_memory_breakdown_data host;
+     host.context = (5760 + 1440)*mib;
+     llama_kv_tier::estimate_pin_budget(hp, 5760*mib, host);
+     GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 0);
+-    hp.qsa_fit_kv_mib = 1024;
++    hp.budget.fit_kv_mib = 1024;
+     llama_kv_tier::estimate_pin_budget(hp, 0, host);
+     GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 0);
+     llama_kv_tier::estimate_pin_budget(hp, 5760*mib, host);
+     GGML_ASSERT(host.context_spillable == 4736*mib && host.pin_reserve == 4768*mib);
+     GGML_ASSERT(host.context == 7200*mib && host.total() == host.context);
+-    hp.qsa_ram_reserve_mib = 6144;
++    hp.budget.ram_reserve_mib = 6144;
+     llama_kv_tier::estimate_pin_budget(hp, 512*mib, host);
+     GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 6816*mib);
+-    hp.qsa_ram_reserve_mib = 1024;
++    hp.budget.ram_reserve_mib = 1024;
+ #endif
+     ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+     ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 256);
+@@ -89,7 +168,7 @@
+     check(1696, true, 0, 32, "eligible");
+     check(1536, true, 31, 31, "active");
+     check(1535, true, 31, 0, "release_low_ram");
+-    hp.qsa_pinned_mib = 0;
++    hp.budget.pinned_mib = 0;
+     check(2048, true, 0, 0, "disabled");
+ }
+ 
+@@ -97,7 +176,7 @@
+     llama_hparams hp = {};
+     hp.qsa_disk_batch_kib = batch_kib;
+     hp.qsa_disk_mmap = mapped;
+-    hp.qsa_ram_reserve_mib = 1024;
++    hp.budget.ram_reserve_mib = 1024;
+     available = 512*mib;
+     constexpr size_t n = 2048;
+     ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+@@ -162,13 +241,15 @@
+ }
+ 
+ int main() {
++    test_memory_budget();
+     test_pin_budget();
+     test_io(0, false);
+     test_io(256, false);
+     test_io(256, true);
+     llama_hparams hp = {};
+-    hp.qsa_ram_reserve_mib = 1024;
+-    hp.qsa_moe_guard_mib = 512;
++    hp.budget.ram_reserve_mib = 1024;
++    hp.budget.moe_guard_mib = 512;
++    hp.budget.enabled = true;
+     hp.qsa_prefetch_mib_s = 16;
+     ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+     auto * k = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 2048);
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -983,6 +983,7 @@
+ 
+     LOG("\n\n");
+     common_perf_print(ctx, smpl);
++    common_log_flush(common_log_main());
+ 
+     llama_backend_free();
+ 
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -26,6 +26,7 @@
+ #include "fit.h"
+ #include "ggml.h"
+ #include "llama.h"
++#include "../../src/llama-ext.h"
+ #include "log.h"
+ 
+ #ifdef _WIN32
+@@ -2414,6 +2415,7 @@
+             prev_inst = &inst;
+         }
+ 
++        llama_model_set_memory_targets(lmodel, { inst.fit_target * 1024 * 1024 }, 0);
+         llama_context * ctx = llama_init_from_model(lmodel, cparams);
+ 
+         // a model without memory reads a prompt in one ubatch
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1266,6 +1266,7 @@
+         std::vector<ggml_backend_dev_t> devs;
+         common_device_memory_data_vec   mem;
+         uint32_t n_expert = 0;
++        size_t extra_host = 0;
+         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
+         std::vector<int64_t> dft_own;
+     };
+@@ -1311,6 +1312,11 @@
+                 // unless the cache keeps experts in them
+                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
+                     m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
++                const auto & draft = mem_dft.back();
++                m.extra_host = (has_draft ? draft.model - draft.model_lazy : 0) + draft.context + draft.compute;
++                if (shared) {
++                    m.extra_host -= std::min(draft.compute, m.mem.back().compute);
++                }
+                 for (size_t j = 0; j < devs_dft.size(); j++) {
+                     for (size_t i = 0; i < m.devs.size(); i++) {
+                         if (devs_dft[j] == m.devs[i]) {
+@@ -1333,8 +1339,9 @@
+         return true;
+     };
+ 
+-    auto margin = [&](size_t i) {
+-        return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
++    auto margin = [&](const measurement & m, size_t i) {
++        const size_t target = params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
++        return (int64_t) (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_GPU ? m.mem.back().budget.device_margin(target) : target);
+     };
+     auto used = [](const common_device_memory_data & d) {
+         return (int64_t) (d.model + d.context + d.compute);
+@@ -1357,7 +1364,7 @@
+     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
+         const auto & host = m.mem.back();
+         const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
+-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
++        return llama_memory_budget::device_room(m.mem[i].free, used(m.mem[i]), margin(m, i), shared, dft_own ? m.dft_own[i] : 0);
+     };
+     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
+     auto room = [&](const measurement & m, bool dft_own = false) {
+@@ -1432,7 +1439,7 @@
+         int64_t free_sum = 0;
+         int64_t used_sum = 0;
+         for (size_t i = 0; i < m.devs.size(); i++) {
+-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
++            fits      = fits && room_dev(m, i) + llama_memory_budget::device_guard >= 0;
+             free_sum += m.mem[i].free;
+             used_sum += used(m.mem[i]);
+         }
+@@ -1549,6 +1556,87 @@
+         lent = measure_lent(m);
+     }
+ 
++    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
++    // cache size: what the devices have left, checked with the cache in place
++    std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
++    if (size_user == 0) {
++        // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
++        int64_t size = size_first;
++        bool    ok   = false;
++        bool    used_cache = true;
++        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
++            params.moe_cache_size = (size_t) size;
++            measurement mc;
++            if (!measure(mc)) {
++                break;
++            }
++            m_cache = mc;
++            // the device that is short lowers the size by its part of the cache
++            double scale = 1.0;
++            int64_t cache = 0;
++            for (size_t id = 0; id < mc.devs.size(); id++) {
++                const int64_t cache_dev = (int64_t) mc.mem[id].context - (int64_t) m.mem[id].context;
++                const int64_t deficit   = -room_dev(mc, id);
++                cache += cache_dev;
++                if (deficit > 0) {
++                    scale = std::min(scale, cache_dev > deficit ? (double) (cache_dev - deficit)/(double) cache_dev : 0.0);
++                }
++            }
++            used_cache = cache > 0;
++            ok         = used_cache && scale == 1.0;
++            if (!ok) {
++                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
++            }
++        }
++        if (!ok) {
++            restore();
++            LOG_WRN("%s: %s, nothing is changed\n", __func__,
++                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
++            return;
++        }
++        params.moe_cache_size = (size_t) size;
++        if (m.devs.size() == 1) {
++            const auto & d = m.mem[0];
++            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
++                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(m, 0)/MiB, host_model/MiB);
++        } else {
++            line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
++        }
++    }
++
++    const auto & budget = m.mem.back().budget;
++    bool measured_cache = true;
++    if (budget.enabled && size_user) {
++        // A fixed cache can still change the graph and its host workspace.
++        measurement fixed;
++        if (measure(fixed)) {
++            m_cache = std::move(fixed);
++        } else {
++            measured_cache = false;
++            LOG_WRN("Memory budget: cannot measure the requested MoE cache, keeping the original load mode\n");
++        }
++    }
++    const auto & final_fit = budget.enabled ? m_cache : m;
++    size_t pending_host = budget.enabled ? final_fit.extra_host : 0;
++    if (budget.enabled) {
++        for (size_t i = 0; i < final_fit.devs.size(); ++i) {
++            const auto & d = final_fit.mem[i];
++            const auto dev = final_fit.devs[i];
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                pending_host += used(d);
++                continue;
++            }
++            const int64_t left = room_dev(final_fit, i);
++            const size_t cache = budget.remaining(d.context, m.mem[i].context);
++            LOG_INF("Memory budget: pool=VRAM stage=fit device=%s free_mib=%.1f weights_mib=%.1f context_mib=%.1f cache_delta_mib=%.1f compute_mib=%.1f reserve_mib=%.1f slack_mib=%.1f\n",
++                    ggml_backend_dev_name(dev), d.free/double(MiB), d.model/double(MiB), d.context/double(MiB), cache/double(MiB),
++                    d.compute/double(MiB), margin(final_fit, i)/double(MiB), left/double(MiB));
++            if (left < 0) {
++                LOG_WRN("Memory budget: %s exceeds its VRAM target including the 64 MiB guard, keeping explicit cache size\n", ggml_backend_dev_name(dev));
++            }
++        }
++    }
++
+     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
+     bool cuda = true;
+     bool igpu = false;
+@@ -1563,14 +1651,21 @@
+         }
+     }
+     const int64_t ram_avail = (int64_t) llama_get_memory_available();
+-    const auto & host = m.mem.back();
+-    const int64_t ram_need = host_model + (int64_t) (host.context + host.compute);
+-    // Keep the full-context estimate for a separate draft or MTP context.
+-    const bool paged = host.pin_reserve && !has_draft && !spec_mtp;
+-    const int64_t spillable = paged ? (int64_t) std::min(host.context_spillable, host.context) : 0;
+-    const int64_t reserve = paged ? (int64_t) host.pin_reserve : 4096*MiB;
+-    const int64_t pin_need = ram_need - spillable + reserve;
++    const auto & host = final_fit.mem.back();
++    const size_t compute = host.compute + pending_host;
++    const int64_t ram_need = host_model + (int64_t) (host.context + compute);
++    const auto plan = budget.plan_host(host_model, host.context, compute, host.context_spillable, host.pin_reserve, has_draft || spec_mtp);
++    const int64_t spillable = (int64_t) plan.spillable;
++    const int64_t reserve = (int64_t) plan.reserve;
++    const int64_t pin_need = (int64_t) plan.required;
++    // The main context already exists at registration time. Its compute buffers and any draft do not.
++    params.moe_fit_host_compute = budget.enabled ? compute + (has_draft || spec_mtp ? host.context_spillable : 0) : 0;
+     const bool can_pin = cuda && host_buffers && !params.no_host;
++    if (budget.enabled) {
++        LOG_INF("Memory budget: pool=RAM stage=fit free_mib=%.1f weights_mib=%.1f resident_estimate_mib=%.1f compute_mib=%.1f extra_mib=%.1f reserve_mib=%.1f pin_max_mib=%u slack_mib=%.1f\n",
++                ram_avail/double(MiB), host_model/double(MiB), (host.context - spillable)/double(MiB), host.compute/double(MiB),
++                pending_host/double(MiB), reserve/double(MiB), budget.moe_pin_max_mib, (ram_avail - pin_need)/double(MiB));
++    }
+     if (cuda) {
+         LOG_INF("%s: MoE pin fit: weights_mib=%" PRId64 " context_mib=%zu compute_mib=%zu spillable_kv_mib=%" PRId64
+                 " reserve_mib=%" PRId64 " required_mib=%" PRId64 " available_mib=%" PRId64 " host_buffers=%d explicit_mode=%d\n",
+@@ -1579,7 +1674,7 @@
+     }
+     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
+     if (!keep.load_mode) {
+-        if (can_pin && ram_avail > 0 && pin_need <= ram_avail) {
++        if (can_pin && measured_cache && budget.allow_direct(host_model, plan.required, ram_avail)) {
+             // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
+             params.load_mode = 2*ram_need + reserve <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
+             line_load = string_format("%s (requesting pinned memory for %" PRId64 " MiB of host weights, %" PRId64 " MiB of RAM available)",
+@@ -1588,7 +1683,9 @@
+             line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
+                 !cuda ? "pinned host experts only help the CUDA backend" :
+                 params.no_host ? "--no-host" : !host_buffers ? "CUDA host buffers disabled" :
+-                !ram_avail ? "available RAM unknown" : "host weights, context, compute and reserve exceed available RAM");
++                !measured_cache ? "cache measurement failed" : !ram_avail ? "available RAM unknown" :
++                budget.enabled && (size_t) host_model > budget.bytes(budget.moe_pin_max_mib) ? "host weights exceed LLAMA_MOE_PIN_MAX_MIB" :
++                "host weights, context, compute and reserve exceed available RAM");
+         }
+     }
+     const bool pinned = can_pin && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+@@ -1598,7 +1695,6 @@
+     // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
+     // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
+     // the compute buffers that are lent to the cache hold experts during generation too
+-    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
+     const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
+     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
+     bool tune_hint = false;
+@@ -1630,53 +1726,6 @@
+             }
+             line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
+                 params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
+-        }
+-    }
+-
+-    // cache size: what the devices have left, checked with the cache in place
+-    std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
+-    if (size_user == 0) {
+-        // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
+-        int64_t size = size_first;
+-        bool    ok   = false;
+-        bool    used_cache = true;
+-        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
+-            params.moe_cache_size = (size_t) size;
+-            measurement mc;
+-            if (!measure(mc)) {
+-                break;
+-            }
+-            m_cache = mc;
+-            // the device that is short lowers the size by its part of the cache
+-            double scale = 1.0;
+-            int64_t cache = 0;
+-            for (size_t id = 0; id < mc.devs.size(); id++) {
+-                const int64_t cache_dev = (int64_t) mc.mem[id].context - (int64_t) m.mem[id].context;
+-                const int64_t deficit   = -room_dev(mc, id);
+-                cache += cache_dev;
+-                if (deficit > 0) {
+-                    scale = std::min(scale, cache_dev > deficit ? (double) (cache_dev - deficit)/(double) cache_dev : 0.0);
+-                }
+-            }
+-            used_cache = cache > 0;
+-            ok         = used_cache && scale == 1.0;
+-            if (!ok) {
+-                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
+-            }
+-        }
+-        if (!ok) {
+-            restore();
+-            LOG_WRN("%s: %s, nothing is changed\n", __func__,
+-                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
+-            return;
+-        }
+-        params.moe_cache_size = (size_t) size;
+-        if (m.devs.size() == 1) {
+-            const auto & d = m.mem[0];
+-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
+-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
+-        } else {
+-            line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
+         }
+     }
+ 
+@@ -1769,6 +1818,10 @@
+     }
+ 
+     pimpl->model.reset(model);
++
++    if (params.fit_params || params.moe_fit_host_compute) {
++        llama_model_set_memory_targets(model, params.fit_params_target, params.moe_fit_host_compute);
++    }
+ 
+     if (model_only) {
+         return;
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -100,6 +100,9 @@
+             ret.back().mb.model   += mb.model;
+             ret.back().mb.context += mb.context;
+             ret.back().mb.compute += mb.compute;
++            if (mb.budget.enabled) {
++                ret.back().mb.budget = mb.budget;
++            }
+             ret.back().mb.context_spillable += mb.context_spillable;
+             ret.back().mb.pin_reserve = std::max(ret.back().mb.pin_reserve, mb.pin_reserve);
+             continue;
+@@ -269,6 +272,7 @@
+         ret[i].compute = impl[i].mb.compute;
+         ret[i].model_lazy = impl[i].model_lazy;
+         ret[i].context_spillable = impl[i].mb.context_spillable;
++        ret[i].budget = impl[i].mb.budget;
+         ret[i].pin_reserve = impl[i].mb.pin_reserve;
+         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+         ret[i].moe_borrow = impl[i].moe_borrow;
+@@ -394,7 +398,8 @@
+         margins.push_back(margins_s[0]);
+     } else {
+         for (size_t id = 0; id < nd; id++) {
+-            margins.push_back(margins_s[id]);
++            const auto & budget = dmds_full.back().mb.budget;
++            margins.push_back(ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_GPU ? budget.device_margin(margins_s[id]) : margins_s[id]);
+         }
+     }
+ 
+diff --git a/common/fit.h b/common/fit.h
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ #include "llama.h"
++#include "../src/llama-memory-budget.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -98,6 +99,7 @@
+     size_t  compute;
+     size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
+     size_t  context_spillable; // host context above the working set of the disk tier
++    llama_memory_budget budget;
+     size_t  pin_reserve; // host headroom when fitting pinned weights
+     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
+     size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -6,6 +6,7 @@
+ 
+ #include "llama.h"
+ #include "llama-arch.h"
++#include "llama-memory-budget.h"
+ 
+ #include <cstdint>
+ #include <map>
+@@ -118,6 +119,8 @@
+     size_t context_spillable = 0; // part of context that can leave RAM when fitting host experts
+     size_t pin_reserve = 0; // host headroom for the same fit
+ 
++    llama_memory_budget budget;
++
+     size_t total() const {
+         return model + context + compute;
+     }
+@@ -148,6 +151,9 @@
+ 
+ // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+ LLAMA_API size_t llama_get_memory_available();
++
++// Set after loading and before the first context is created.
++LLAMA_API void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute);
+ 
+ // the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
+ // 0 if dev does not lend its compute buffer
+diff --git a/common/log.cpp b/common/log.cpp
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -562,7 +562,8 @@
+     auto verbosity = common_log_get_verbosity(level);
+     // Show runtime cache diagnostics at the normal server verbosity without the model loader trace.
+     if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
+-            strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
++            strncmp(text, "Memory budget:", 14) == 0 || strncmp(text, "MoE shared:", 11) == 0 ||
++            strncmp(text, "MoE pin:", 8) == 0 || strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
+         verbosity = LOG_LEVEL_INFO;
+     }
+     if (verbosity <= common_log_verbosity_thold) {
+diff --git a/docs/moe-cache.md b/docs/moe-cache.md
+--- a/docs/moe-cache.md
++++ b/docs/moe-cache.md
+@@ -12,7 +12,7 @@
+ 
+ With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. With a CPU share, the device picks the misses left to the CPU and passes them to the host from within the graph; the CPU computes them while the device computes the other experts. This needs all the cached layers on one device and threads (`-t`, `-tb`) that leave at least 2 CPUs free. When other programs use all the CPUs it is much slower than the lookup on the host. This is not used with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
+ 
+-The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
++The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB under the legacy policy (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
+ 
+ ## Models larger than the RAM
+ 
+@@ -41,6 +41,8 @@
+ build/bin/llama-server -m model.gguf --moe-cache-fit
+ ```
+ 
++Qwen4Exp uses [separate RAM and VRAM budgets](../omen4/README.md#ram-and-vram-budgets) by default. The Qwen4Exp automatic host weight cap is `LLAMA_MOE_PIN_MAX_MIB=18432` MiB, subject to available memory and reserves. With paging enabled, the device margin also covers the tier's VRAM reserve. `LLAMA_MEMORY_BUDGET=0` restores the previous policy.
++
+ | Argument | Choice |
+ |---|---|
+ | experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise |
+diff --git a/src/llama-memory-budget.h b/src/llama-memory-budget.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-memory-budget.h
+@@ -0,0 +1,121 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++// One policy per model. Device-local copies never add to the host's available RAM.
++struct llama_memory_budget {
++    static constexpr size_t mib = 1024*1024;
++    static constexpr size_t growth_margin = 128*mib;
++
++    bool enabled = false;
++    uint32_t ram_reserve_mib = 0;
++    uint32_t vram_reserve_mib = 0;
++    uint32_t ram_limit_mib = 0;
++    uint32_t pinned_mib = 0;
++    uint32_t moe_guard_mib = 0;
++    uint32_t fit_kv_mib = 0;
++    uint32_t moe_pin_max_mib = 18432;
++    size_t pending_compute = 0;
++
++    static size_t bytes(uint64_t size_mib) {
++        return size_mib > SIZE_MAX/mib ? SIZE_MAX : size_t(size_mib)*mib;
++    }
++
++    static size_t remaining(size_t free, size_t cost) {
++        return free > cost ? free - cost : 0;
++    }
++
++    static size_t add(size_t a, size_t b) {
++        return a + std::min(b, SIZE_MAX - a);
++    }
++
++    // At fit time, only K/V above the disk tier's working set can leave RAM.
++    size_t spillable(size_t paged_bytes) const {
++        return fit_kv_mib ? remaining(paged_bytes, bytes(fit_kv_mib)) : 0;
++    }
++
++    size_t host_margin(bool paged) const {
++        const uint64_t base = enabled || paged ? std::max(4096u, ram_reserve_mib) : 4096;
++        return bytes(paged ? base + moe_guard_mib + pinned_mib + 128 : base);
++    }
++
++    size_t device_margin(size_t fit_target) const {
++        return enabled ? std::max(fit_target, bytes(vram_reserve_mib)) : fit_target;
++    }
++
++    static constexpr int64_t device_guard = 64*mib;
++
++    static int64_t device_room(int64_t free, int64_t used, int64_t margin, int64_t shared, int64_t draft) {
++        return free - used - margin - device_guard - shared - draft;
++    }
++
++    struct host_plan {
++        size_t spillable;
++        size_t reserve;
++        size_t required;
++    };
++
++    host_plan plan_host(size_t weights, size_t context, size_t compute, size_t can_spill, size_t pin_reserve, bool full_history) const {
++        const size_t spill = full_history ? 0 : std::min(can_spill, context);
++        const size_t reserve = !full_history && pin_reserve ? pin_reserve : host_margin(false);
++        return { spill, reserve, add(add(weights, context - spill), add(compute, reserve)) };
++    }
++
++    // A direct load requests all host weights. An mmap load can register whole tensors individually.
++    bool allow_direct(size_t weights, size_t required, size_t available) const {
++        return available && required <= available && (!enabled || (moe_pin_max_mib && weights <= bytes(moe_pin_max_mib)));
++    }
++
++    size_t pending_host(size_t paged_bytes) const {
++        return add(pending_compute, paged_bytes - spillable(paged_bytes));
++    }
++
++    size_t registration(size_t total, size_t free, size_t registered, size_t devices, size_t paged_bytes) const {
++        const size_t reserve = enabled ? host_margin(paged_bytes > 0) : bytes(moe_guard_mib ? std::max(4096u, ram_reserve_mib) : 4096);
++        const size_t limit = enabled ? std::min(bytes(moe_pin_max_mib), remaining(total, reserve)) : remaining(total/2, reserve);
++        const size_t room = remaining(limit/std::max<size_t>(1, devices), registered);
++        return std::min(room, remaining(remaining(free, reserve), enabled ? pending_host(paged_bytes) : 0));
++    }
++
++    size_t host_reserve(size_t mapped) const {
++        return add(bytes(ram_reserve_mib), std::min(mapped, bytes(moe_guard_mib)));
++    }
++
++    // The OS free counters already exclude live allocations. Credit only the buffer being resized.
++    static size_t capacity(size_t free, size_t reserve, size_t current) {
++        return free < reserve ? remaining(current, reserve - free) : add(current, free - reserve);
++    }
++
++    size_t pageable(size_t free, size_t reserve, size_t resident, size_t previous, size_t history, bool cold) const {
++        const size_t limit = ram_limit_mib ? std::min(history, bytes(ram_limit_mib)) : history;
++        if (!free) {
++            // Without a reading, do not expand into the whole virtual history.
++            const size_t fallback = enabled && fit_kv_mib ? std::min(limit, bytes(fit_kv_mib)) : limit;
++            return previous ? std::min(previous, limit) : fallback;
++        }
++        const size_t target = capacity(free, reserve, resident);
++        if (cold && free >= reserve && free - reserve <= growth_margin) {
++            return std::min({ previous, limit, enabled ? target : SIZE_MAX });
++        }
++        return std::min(target, limit);
++    }
++
++    size_t pin_threshold(size_t reserve) const {
++        return add(reserve, add(growth_margin, bytes(pinned_mib)));
++    }
++
++    uint32_t hot_rows(size_t free, size_t row, uint32_t current, uint32_t requested, bool initial, bool pack, size_t fit_target) const {
++        const size_t margin = enabled ? device_margin(fit_target) : bytes(vram_reserve_mib);
++        const size_t reserve = add(margin, !current && pack ? 4*mib : 0);
++        if (!row || (current && row > SIZE_MAX/current)) {
++            return 0;
++        }
++        const size_t rows = capacity(free, reserve, size_t(current)*row)/row;
++        if (!initial && rows > current && capacity(free, add(reserve, growth_margin), size_t(current)*row)/row < requested) {
++            return current;
++        }
++        return uint32_t(std::min<size_t>(requested, rows/256*256));
++    }
++};
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -628,6 +628,7 @@
+ 
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
++    size_t moe_fit_host_compute = 0;   // RAM needed after expert registration
+     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+ 
+     // parameters set by the user, which moe_cache_fit keeps
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -703,6 +703,7 @@
+     bool is_meta;
+ 
+     ggml_backend_dev_t dev;
++    size_t fit_target = 0;
+ };
+ 
+ struct llama_meta_device_get_split_state_userdata {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3803,6 +3803,17 @@
+     return model->lazy_size();
+ }
+ 
++void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute) {
++    auto & budget = model->hparams.budget;
++    if (!budget.enabled) {
++        return;
++    }
++    budget.pending_compute = host_compute;
++    for (size_t i = 0; i < model->devices.size() && !margins.empty(); ++i) {
++        model->devices[i].fit_target = margins[std::min(i, margins.size() - 1)];
++    }
++}
++
+ int32_t llama_model_n_devices(const struct llama_model * model) {
+     return (int32_t)model->devices.size();
+ }
+diff --git a/omen4/budget-fit.csv b/omen4/budget-fit.csv
+new file mode 100644
+--- /dev/null
++++ b/omen4/budget-fit.csv
+@@ -0,0 +1,20 @@
++synthetic_case,manager,ram_free_mib,host_weights_mib,configured_pin_max_mib,required_ram_mib,mode,vram_free_mib,gpu_weights_mib,fit_target_mib,tier_target_mib,effective_target_mib,cache_budget_mib,cache_context_delta_mib
++base_16g,1,25000,16384,18432,23831,dio,4096,100,1024,512,1024.0,1803,91.1
++vram_low,1,25000,16384,18432,23831,dio,3072,100,1024,512,1024.0,779,91.1
++ram_low,1,22500,16384,18432,23831,auto,4096,100,1024,512,1024.0,1803,91.1
++both_low,1,22500,16384,18432,23831,auto,3072,100,1024,512,1024.0,779,91.1
++separate_gpu_weights,1,25000,16384,18432,23831,dio,4096,1124,1024,512,1024.0,779,91.1
++host_18g_low,1,25000,18432,18432,25879,auto,4096,100,1024,512,1024.0,1803,91.1
++host_18g_below,1,25878,18432,18432,25879,auto,4096,100,1024,512,1024.0,1803,91.1
++host_18g_exact,1,25879,18432,18432,25879,dio,4096,100,1024,512,1024.0,1803,91.1
++above_cap,1,26624,18433,18432,25880,auto,4096,100,1024,512,1024.0,1803,91.1
++higher_cap,1,26624,18433,19000,25880,dio,4096,100,1024,512,1024.0,1803,91.1
++cap_zero,1,25000,16384,0,23831,auto,4096,100,1024,512,1024.0,1803,91.1
++explicit_dio,1,25000,16384,0,23831,dio,4096,100,1024,512,1024.0,1803,91.1
++tier_reserve_wins,1,25000,16384,18432,23831,dio,4096,100,256,768,768.0,2059,91.1
++fit_target_wins,1,25000,16384,18432,23831,dio,4096,100,768,256,768.0,2059,91.1
++high_reserve,1,25000,16384,18432,23831,dio,4096,100,1024,1536,1536.0,1291,91.1
++legacy,0,25000,16384,18432,23831,dio,4096,100,256,768,,2571,
++fixed_over_target,1,25000,16384,18432,23831,dio,2048,100,1024,512,1024.0,16,15.8
++no_room,1,25000,16384,18432,,auto,2048,100,1024,512,,0,
++unknown_vram,1,25000,16384,18432,,auto,0,100,1024,512,,0,
+diff --git a/omen4/budget-regression.csv b/omen4/budget-regression.csv
+new file mode 100644
+--- /dev/null
++++ b/omen4/budget-regression.csv
+@@ -0,0 +1,5 @@
++cpu_simulation,mode,context,input_tokens,decode_steps,block_size,top_blocks,vram_target_mib,l3_cap_mib,first_decode_visible,sampled_logits,matched_baseline,sampled_resident_mib,sampled_cold_mib,read_bytes,write_bytes,sample_sha256
++adaptive,auto,1048576,732768,128,128,3,0,0,732769,39296,yes,201.266,0.000,0,0,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
++adaptive,dio,1048576,732768,128,128,3,0,0,732769,39296,yes,201.266,0.000,0,0,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
++forced_spill,auto,1048576,732768,128,128,3,1024,192,732769,39296,yes,192.000,9.266,622592,10338304,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
++forced_spill,dio,1048576,732768,128,128,3,1024,192,732769,39296,yes,192.000,9.266,622592,10338304,4c1ae62de88c89a432b128f33e294169915af1162d2f6e45a51efaeadce03453
+diff --git a/omen4/changes.patch b/omen4/changes.patch
+--- a/omen4/changes.patch
++++ b/omen4/changes.patch
+@@ -1,7 +1,141 @@
+ diff --git a/common/common.cpp b/common/common.cpp
+ --- a/common/common.cpp
+ +++ b/common/common.cpp
+-@@ -1552,26 +1552,46 @@
++@@ -1266,6 +1266,7 @@
++         std::vector<ggml_backend_dev_t> devs;
++         common_device_memory_data_vec   mem;
++         uint32_t n_expert = 0;
+++        size_t extra_host = 0;
++         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
++         std::vector<int64_t> dft_own;
++     };
++@@ -1311,6 +1312,11 @@
++                 // unless the cache keeps experts in them
++                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
++                     m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
+++                const auto & draft = mem_dft.back();
+++                m.extra_host = (has_draft ? draft.model - draft.model_lazy : 0) + draft.context + draft.compute;
+++                if (shared) {
+++                    m.extra_host -= std::min(draft.compute, m.mem.back().compute);
+++                }
++                 for (size_t j = 0; j < devs_dft.size(); j++) {
++                     for (size_t i = 0; i < m.devs.size(); i++) {
++                         if (devs_dft[j] == m.devs[i]) {
++@@ -1333,8 +1339,9 @@
++         return true;
++     };
++
++-    auto margin = [&](size_t i) {
++-        return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+++    auto margin = [&](const measurement & m, size_t i) {
+++        const size_t target = params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+++        return (int64_t) (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_GPU ? m.mem.back().budget.device_margin(target) : target);
++     };
++     auto used = [](const common_device_memory_data & d) {
++         return (int64_t) (d.model + d.context + d.compute);
++@@ -1357,7 +1364,7 @@
++     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
++         const auto & host = m.mem.back();
++         const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
++-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
+++        return llama_memory_budget::device_room(m.mem[i].free, used(m.mem[i]), margin(m, i), shared, dft_own ? m.dft_own[i] : 0);
++     };
++     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
++     auto room = [&](const measurement & m, bool dft_own = false) {
++@@ -1432,7 +1439,7 @@
++         int64_t free_sum = 0;
++         int64_t used_sum = 0;
++         for (size_t i = 0; i < m.devs.size(); i++) {
++-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+++            fits      = fits && room_dev(m, i) + llama_memory_budget::device_guard >= 0;
++             free_sum += m.mem[i].free;
++             used_sum += used(m.mem[i]);
++         }
++@@ -1549,36 +1556,145 @@
++         lent = measure_lent(m);
++     }
++
+++    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
+++    // cache size: what the devices have left, checked with the cache in place
+++    std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
+++    if (size_user == 0) {
+++        // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
+++        int64_t size = size_first;
+++        bool    ok   = false;
+++        bool    used_cache = true;
+++        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
+++            params.moe_cache_size = (size_t) size;
+++            measurement mc;
+++            if (!measure(mc)) {
+++                break;
+++            }
+++            m_cache = mc;
+++            // the device that is short lowers the size by its part of the cache
+++            double scale = 1.0;
+++            int64_t cache = 0;
+++            for (size_t id = 0; id < mc.devs.size(); id++) {
+++                const int64_t cache_dev = (int64_t) mc.mem[id].context - (int64_t) m.mem[id].context;
+++                const int64_t deficit   = -room_dev(mc, id);
+++                cache += cache_dev;
+++                if (deficit > 0) {
+++                    scale = std::min(scale, cache_dev > deficit ? (double) (cache_dev - deficit)/(double) cache_dev : 0.0);
+++                }
+++            }
+++            used_cache = cache > 0;
+++            ok         = used_cache && scale == 1.0;
+++            if (!ok) {
+++                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
+++            }
+++        }
+++        if (!ok) {
+++            restore();
+++            LOG_WRN("%s: %s, nothing is changed\n", __func__,
+++                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
+++            return;
+++        }
+++        params.moe_cache_size = (size_t) size;
+++        if (m.devs.size() == 1) {
+++            const auto & d = m.mem[0];
+++            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
+++                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(m, 0)/MiB, host_model/MiB);
+++        } else {
+++            line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
+++        }
+++    }
+++
+++    const auto & budget = m.mem.back().budget;
+++    bool measured_cache = true;
+++    if (budget.enabled && size_user) {
+++        // A fixed cache can still change the graph and its host workspace.
+++        measurement fixed;
+++        if (measure(fixed)) {
+++            m_cache = std::move(fixed);
+++        } else {
+++            measured_cache = false;
+++            LOG_WRN("Memory budget: cannot measure the requested MoE cache, keeping the original load mode\n");
+++        }
+++    }
+++    const auto & final_fit = budget.enabled ? m_cache : m;
+++    size_t pending_host = budget.enabled ? final_fit.extra_host : 0;
+++    if (budget.enabled) {
+++        for (size_t i = 0; i < final_fit.devs.size(); ++i) {
+++            const auto & d = final_fit.mem[i];
+++            const auto dev = final_fit.devs[i];
+++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+++                pending_host += used(d);
+++                continue;
+++            }
+++            const int64_t left = room_dev(final_fit, i);
+++            const size_t cache = budget.remaining(d.context, m.mem[i].context);
+++            LOG_INF("Memory budget: pool=VRAM stage=fit device=%s free_mib=%.1f weights_mib=%.1f context_mib=%.1f cache_delta_mib=%.1f compute_mib=%.1f reserve_mib=%.1f slack_mib=%.1f\n",
+++                    ggml_backend_dev_name(dev), d.free/double(MiB), d.model/double(MiB), d.context/double(MiB), cache/double(MiB),
+++                    d.compute/double(MiB), margin(final_fit, i)/double(MiB), left/double(MiB));
+++            if (left < 0) {
+++                LOG_WRN("Memory budget: %s exceeds its VRAM target including the 64 MiB guard, keeping explicit cache size\n", ggml_backend_dev_name(dev));
+++            }
+++        }
+++    }
+++
+      // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
+      bool cuda = true;
+      bool igpu = false;
+@@ -17,14 +151,21 @@
+      }
+      const int64_t ram_avail = (int64_t) llama_get_memory_available();
+ -    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
+-+    const auto & host = m.mem.back();
+-+    const int64_t ram_need = host_model + (int64_t) (host.context + host.compute);
+-+    // Keep the full-context estimate for a separate draft or MTP context.
+-+    const bool paged = host.pin_reserve && !has_draft && !spec_mtp;
+-+    const int64_t spillable = paged ? (int64_t) std::min(host.context_spillable, host.context) : 0;
+-+    const int64_t reserve = paged ? (int64_t) host.pin_reserve : 4096*MiB;
+-+    const int64_t pin_need = ram_need - spillable + reserve;
+++    const auto & host = final_fit.mem.back();
+++    const size_t compute = host.compute + pending_host;
+++    const int64_t ram_need = host_model + (int64_t) (host.context + compute);
+++    const auto plan = budget.plan_host(host_model, host.context, compute, host.context_spillable, host.pin_reserve, has_draft || spec_mtp);
+++    const int64_t spillable = (int64_t) plan.spillable;
+++    const int64_t reserve = (int64_t) plan.reserve;
+++    const int64_t pin_need = (int64_t) plan.required;
+++    // The main context already exists at registration time. Its compute buffers and any draft do not.
+++    params.moe_fit_host_compute = budget.enabled ? compute + (has_draft || spec_mtp ? host.context_spillable : 0) : 0;
+ +    const bool can_pin = cuda && host_buffers && !params.no_host;
+++    if (budget.enabled) {
+++        LOG_INF("Memory budget: pool=RAM stage=fit free_mib=%.1f weights_mib=%.1f resident_estimate_mib=%.1f compute_mib=%.1f extra_mib=%.1f reserve_mib=%.1f pin_max_mib=%u slack_mib=%.1f\n",
+++                ram_avail/double(MiB), host_model/double(MiB), (host.context - spillable)/double(MiB), host.compute/double(MiB),
+++                pending_host/double(MiB), reserve/double(MiB), budget.moe_pin_max_mib, (ram_avail - pin_need)/double(MiB));
+++    }
+ +    if (cuda) {
+ +        LOG_INF("%s: MoE pin fit: weights_mib=%" PRId64 " context_mib=%zu compute_mib=%zu spillable_kv_mib=%" PRId64
+ +                " reserve_mib=%" PRId64 " required_mib=%" PRId64 " available_mib=%" PRId64 " host_buffers=%d explicit_mode=%d\n",
+@@ -34,7 +175,7 @@
+      std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
+      if (!keep.load_mode) {
+ -        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+-+        if (can_pin && ram_avail > 0 && pin_need <= ram_avail) {
+++        if (can_pin && measured_cache && budget.allow_direct(host_model, plan.required, ram_avail)) {
+              // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
+ -            params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
+ -            line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
+@@ -49,42 +190,150 @@
+ -    }
+ -    const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+ +                params.no_host ? "--no-host" : !host_buffers ? "CUDA host buffers disabled" :
+-+                !ram_avail ? "available RAM unknown" : "host weights, context, compute and reserve exceed available RAM");
+++                !measured_cache ? "cache measurement failed" : !ram_avail ? "available RAM unknown" :
+++                budget.enabled && (size_t) host_model > budget.bytes(budget.moe_pin_max_mib) ? "host weights exceed LLAMA_MOE_PIN_MAX_MIB" :
+++                "host weights, context, compute and reserve exceed available RAM");
+ +        }
+ +    }
+ +    const bool pinned = can_pin && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+          params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+ 
+      // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
++     // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
++     // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
++     // the compute buffers that are lent to the cache hold experts during generation too
++-    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
++     const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
++     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
++     bool tune_hint = false;
++@@ -1610,53 +1726,6 @@
++             }
++             line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
++                 params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
++-        }
++-    }
++-
++-    // cache size: what the devices have left, checked with the cache in place
++-    std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
++-    if (size_user == 0) {
++-        // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
++-        int64_t size = size_first;
++-        bool    ok   = false;
++-        bool    used_cache = true;
++-        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
++-            params.moe_cache_size = (size_t) size;
++-            measurement mc;
++-            if (!measure(mc)) {
++-                break;
++-            }
++-            m_cache = mc;
++-            // the device that is short lowers the size by its part of the cache
++-            double scale = 1.0;
++-            int64_t cache = 0;
++-            for (size_t id = 0; id < mc.devs.size(); id++) {
++-                const int64_t cache_dev = (int64_t) mc.mem[id].context - (int64_t) m.mem[id].context;
++-                const int64_t deficit   = -room_dev(mc, id);
++-                cache += cache_dev;
++-                if (deficit > 0) {
++-                    scale = std::min(scale, cache_dev > deficit ? (double) (cache_dev - deficit)/(double) cache_dev : 0.0);
++-                }
++-            }
++-            used_cache = cache > 0;
++-            ok         = used_cache && scale == 1.0;
++-            if (!ok) {
++-                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
++-            }
++-        }
++-        if (!ok) {
++-            restore();
++-            LOG_WRN("%s: %s, nothing is changed\n", __func__,
++-                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
++-            return;
++-        }
++-        params.moe_cache_size = (size_t) size;
++-        if (m.devs.size() == 1) {
++-            const auto & d = m.mem[0];
++-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
++-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
++-        } else {
++-            line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
++         }
++     }
++
++@@ -1749,6 +1818,10 @@
++     }
++
++     pimpl->model.reset(model);
+++
+++    if (params.fit_params || params.moe_fit_host_compute) {
+++        llama_model_set_memory_targets(model, params.fit_params_target, params.moe_fit_host_compute);
+++    }
++
++     if (model_only) {
++         return;
++diff --git a/common/common.h b/common/common.h
++--- a/common/common.h
+++++ b/common/common.h
++@@ -628,6 +628,7 @@
++
++     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
++     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+++    size_t moe_fit_host_compute = 0;   // RAM needed after expert registration
++     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
++
++     // parameters set by the user, which moe_cache_fit keeps
+ diff --git a/common/fit.cpp b/common/fit.cpp
+ --- a/common/fit.cpp
+ +++ b/common/fit.cpp
+-@@ -100,6 +100,8 @@
++@@ -100,6 +100,11 @@
+              ret.back().mb.model   += mb.model;
+              ret.back().mb.context += mb.context;
+              ret.back().mb.compute += mb.compute;
+++            if (mb.budget.enabled) {
+++                ret.back().mb.budget = mb.budget;
+++            }
+ +            ret.back().mb.context_spillable += mb.context_spillable;
+ +            ret.back().mb.pin_reserve = std::max(ret.back().mb.pin_reserve, mb.pin_reserve);
+              continue;
+          }
+ 
+-@@ -266,6 +268,8 @@
++@@ -266,6 +271,9 @@
+          ret[i].context = impl[i].mb.context;
+          ret[i].compute = impl[i].mb.compute;
+          ret[i].model_lazy = impl[i].model_lazy;
+ +        ret[i].context_spillable = impl[i].mb.context_spillable;
+++        ret[i].budget = impl[i].mb.budget;
+ +        ret[i].pin_reserve = impl[i].mb.pin_reserve;
+          ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+          ret[i].moe_borrow = impl[i].moe_borrow;
+          ret[i].compute_shareable = impl[i].compute_shareable;
++@@ -390,7 +398,8 @@
++         margins.push_back(margins_s[0]);
++     } else {
++         for (size_t id = 0; id < nd; id++) {
++-            margins.push_back(margins_s[id]);
+++            const auto & budget = dmds_full.back().mb.budget;
+++            margins.push_back(ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_GPU ? budget.device_margin(margins_s[id]) : margins_s[id]);
++         }
++     }
++
+ diff --git a/common/fit.h b/common/fit.h
+ --- a/common/fit.h
+ +++ b/common/fit.h
+-@@ -97,6 +97,8 @@
++@@ -2,6 +2,7 @@
++
++ #include "ggml.h"
++ #include "llama.h"
+++#include "../src/llama-memory-budget.h"
++
++ #include <string>
++ #include <vector>
++@@ -97,6 +98,9 @@
+      size_t  context;
+      size_t  compute;
+      size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
+ +    size_t  context_spillable; // host context above the working set of the disk tier
+++    llama_memory_budget budget;
+ +    size_t  pin_reserve; // host headroom when fitting pinned weights
+      uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
+      size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+@@ -92,13 +341,14 @@
+ diff --git a/common/log.cpp b/common/log.cpp
+ --- a/common/log.cpp
+ +++ b/common/log.cpp
+-@@ -560,6 +560,11 @@
++@@ -560,6 +560,12 @@
+  
+  void common_log_default_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+      auto verbosity = common_log_get_verbosity(level);
+ +    // Show runtime cache diagnostics at the normal server verbosity without the model loader trace.
+ +    if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
+-+            strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
+++            strncmp(text, "Memory budget:", 14) == 0 || strncmp(text, "MoE shared:", 11) == 0 ||
+++            strncmp(text, "MoE pin:", 8) == 0 || strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
+ +        verbosity = LOG_LEVEL_INFO;
+ +    }
+      if (verbosity <= common_log_verbosity_thold) {
+@@ -481,20 +731,73 @@
+  #include "llama-mmap.h"
+  #include "llama-model.h"
+  #include "llama-moe-cache.h"
+-@@ -653,6 +654,29 @@
++@@ -167,6 +168,39 @@
++     /*.name             =*/ "direct depthwise conv",
++     /*.n_tokens_per_seq =*/ 1,
++ };
+++
+++static void log_memory_pools(const llama_model & model, const llama_memory_breakdown & buffers, size_t paged, size_t mapped) {
+++    const auto & budget = model.hparams.budget;
+++    constexpr double mib = 1024.0*1024;
+++    if (!budget.enabled) {
+++        LLAMA_LOG_INFO("Memory budget: mode=legacy\n");
+++        return;
+++    }
+++
+++    llama_memory_breakdown_data host;
+++    std::map<ggml_backend_dev_t, llama_memory_breakdown_data> devices;
+++    for (const auto & [buft, data] : buffers) {
+++        auto * dev = ggml_backend_buft_get_device(buft);
+++        auto & pool = !dev || ggml_backend_buft_is_host(buft) || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host : devices[dev];
+++        pool.model   += data.model;
+++        pool.context += data.context;
+++        pool.compute += data.compute;
+++    }
+++    // Mappings and virtual K/V are logical sizes. Use OS counters for remaining room.
+++    LLAMA_LOG_INFO("Memory budget: pool=RAM stage=loaded free_mib=%.1f model_buffers_mib=%.1f fixed_context_mib=%.1f paged_kv_mib=%.1f compute_mib=%.1f kv_reserve_mib=%.1f pin_max_mib=%u\n",
+++            llama_get_memory_available()/mib, host.model/mib, budget.remaining(host.context, paged)/mib, paged/mib,
+++            host.compute/mib, budget.host_reserve(mapped)/mib, budget.moe_pin_max_mib);
+++    for (const auto & device : model.devices) {
+++        if (ggml_backend_dev_type(device.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+++            continue;
+++        }
+++        size_t free = 0, total = 0;
+++        ggml_backend_dev_memory(device.dev, &free, &total);
+++        const auto & pool = devices[device.dev];
+++        LLAMA_LOG_INFO("Memory budget: pool=VRAM stage=loaded device=%s total_mib=%.1f free_mib=%.1f model_buffers_mib=%.1f context_mib=%.1f compute_mib=%.1f reserve_mib=%.1f\n",
+++                ggml_backend_dev_name(device.dev), total/mib, free/mib, pool.model/mib, pool.context/mib, pool.compute/mib, budget.device_margin(device.fit_target)/mib);
+++    }
+++}
++
++ llama_context::llama_context(
++         const llama_model & model,
++@@ -645,13 +679,40 @@
++             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
++         }
++
+++        auto * tier_kv = hparams.qsa_disk && memory ? static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn() : nullptr;
+++        const size_t paged = tier_kv ? tier_kv->get_paged_bytes() : 0;
++         if (cparams.moe_cache_size > 0) {
++-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+++            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, paged);
++         } else if (llama_moe_cache::required(model)) {
++             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
++         }
+  
+          sched_reserve();
+- 
+++
+ +        if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+ +            llama_moe_cache::log_pins(model, moe_cache.get());
+ +            const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+-+            auto * tier = hparams.qsa_disk && memory ? static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn()->get_tier() : nullptr;
+++            auto * tier = tier_kv ? tier_kv->get_tier() : nullptr;
+ +            if (tier && !rows) {
+ +                throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
+ +            }
+++            const size_t mapped = moe_cache ? moe_cache->unpinned_mapped_bytes() : 0;
+ +            if (tier && moe_cache) {
+-+                tier->set_moe(moe_cache->unpinned_mapped_bytes());
+-+            }
+++                tier->set_moe(mapped);
+++            }
+++            log_memory_pools(model, memory_breakdown(), paged, mapped);
+ +            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+ +                    llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+ +                    rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+@@ -507,11 +810,10 @@
+ +        } else if (!model.no_alloc() && (getenv("LLAMA_QSA_LOG_EVERY") || getenv("LLAMA_QSA_HOT_ROWS") || getenv("LLAMA_QSA_BLOCK_SIZE"))) {
+ +            LLAMA_LOG_INFO("QSA inactive: arch=%s, these settings apply only to qwen4exp\n", llm_arch_name(model.arch));
+ +        }
+-+
++
+          if (!cparams.flash_attn) {
+              if (ggml_is_quantized(params.type_v)) {
+-                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
+-@@ -776,6 +800,14 @@
++@@ -776,6 +837,14 @@
+      if (cparams.auto_fkvr) {
+          cparams.fused_kv_rows = cparams.flash_attn;
+          resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+@@ -526,7 +828,7 @@
+          if (cparams.fused_kv_rows && cparams.kv_unified) {
+              for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                  if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
+-@@ -1234,6 +1266,14 @@
++@@ -1234,6 +1303,14 @@
+  
+      n_queued_tokens = 0;
+      t_compute_start_us = 0;
+@@ -541,7 +843,7 @@
+  }
+  
+  const llama_model & llama_context::get_model() const {
+-@@ -2081,6 +2121,19 @@
++@@ -2081,6 +2158,19 @@
+          }
+      }
+  
+@@ -561,7 +863,7 @@
+      sched_need_reserve = true;
+  }
+  
+-@@ -2126,6 +2179,12 @@
++@@ -2126,6 +2216,12 @@
+  }
+  
+  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+@@ -574,7 +876,7 @@
+      if (mctx && !mctx->apply()) {
+          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+          ret = GGML_STATUS_FAILED;
+-@@ -2200,6 +2259,23 @@
++@@ -2200,6 +2296,23 @@
+          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+          ret = status;
+          return nullptr;
+@@ -598,7 +900,7 @@
+      }
+  
+      ret = GGML_STATUS_SUCCESS;
+-@@ -3285,6 +3361,16 @@
++@@ -3285,6 +3398,16 @@
+      // models with few tensors per layer (e.g. fused QKV)
+      if (cparams.kv_quantized) {
+          res += 16u*model.hparams.n_layer_all;
+@@ -615,7 +917,7 @@
+      }
+  
+      // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+-@@ -3718,6 +3804,8 @@
++@@ -3718,6 +3841,8 @@
+  public:
+      llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
+  
+@@ -624,7 +926,7 @@
+      void write(const void * /* src */, size_t size) override {
+          size_written += size;
+      }
+-@@ -3742,6 +3830,8 @@
++@@ -3742,6 +3867,8 @@
+  
+  class llama_io_write_host : public llama_io_write_i {
+  public:
+@@ -633,7 +935,7 @@
+      llama_io_write_host(
+              uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+  
+-@@ -3814,6 +3904,8 @@
++@@ -3814,6 +3941,8 @@
+  
+  class llama_io_read_host : public llama_io_read_i {
+  public:
+@@ -642,7 +944,7 @@
+      llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+  
+      ~llama_io_read_host() {
+-@@ -3888,6 +3980,8 @@
++@@ -3888,6 +4017,8 @@
+  
+  class llama_io_write_file : public llama_io_write_i {
+  public:
+@@ -651,7 +953,7 @@
+      llama_io_write_file(llama_file * f) : file(f) {}
+  
+      void write(const void * src, size_t size) override {
+-@@ -3913,6 +4007,8 @@
++@@ -3913,6 +4044,8 @@
+  
+  class llama_io_read_file : public llama_io_read_i {
+  public:
+@@ -660,7 +962,16 @@
+      llama_io_read_file(llama_file * f) : file(f) {}
+  
+      void read(void * dst, size_t size) override {
+-@@ -4592,6 +4688,10 @@
++@@ -4586,12 +4719,19 @@
++
++ llama_memory_breakdown llama_context::memory_breakdown() const {
++     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
+++    if (model.hparams.budget.enabled) {
+++        ret[ggml_backend_cpu_buffer_type()].budget = model.hparams.budget;
+++    }
++     for (const auto & [buft, size] : model.memory_breakdown()) {
++         ret[buft].model += size;
++     }
+      if (memory) {
+          for (const auto & [buft, size] : memory->memory_breakdown()) {
+              ret[buft].context += size;
+@@ -688,15 +999,35 @@
+ diff --git a/src/llama-ext.h b/src/llama-ext.h
+ --- a/src/llama-ext.h
+ +++ b/src/llama-ext.h
+-@@ -115,6 +115,8 @@
++@@ -6,6 +6,7 @@
++
++ #include "llama.h"
++ #include "llama-arch.h"
+++#include "llama-memory-budget.h"
++
++ #include <cstdint>
++ #include <map>
++@@ -115,6 +116,10 @@
+      size_t model   = 0; // memory allocated for the model
+      size_t context = 0; // memory allocated for the context
+      size_t compute = 0; // memory allocated for temporary compute buffers
+ +    size_t context_spillable = 0; // part of context that can leave RAM when fitting host experts
+ +    size_t pin_reserve = 0; // host headroom for the same fit
+++
+++    llama_memory_budget budget;
+ 
+      size_t total() const {
+          return model + context + compute;
++@@ -146,6 +151,9 @@
++
++ // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
++ LLAMA_API size_t llama_get_memory_available();
+++
+++// Set after loading and before the first context is created.
+++LLAMA_API void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute);
++
++ // the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
++ // 0 if dev does not lend its compute buffer
+ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+ --- a/src/llama-graph.cpp
+ +++ b/src/llama-graph.cpp
+@@ -747,7 +1078,15 @@
+ diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+ --- a/src/llama-hparams.h
+ +++ b/src/llama-hparams.h
+-@@ -368,6 +368,24 @@
++@@ -1,6 +1,7 @@
++ #pragma once
++
++ #include "llama.h"
+++#include "llama-memory-budget.h"
++
++ #include <array>
++ #include <bitset>
++@@ -368,6 +369,19 @@
+      uint32_t indexer_kpool_row = 3;
+      // pools are consecutive cells in sequence order, not runs of consecutive positions
+      bool     indexer_kpool_by_order = false;
+@@ -757,13 +1096,8 @@
+ +    uint32_t qsa_disk_batch_kib = 256;
+ +    uint32_t qsa_disk_queue_depth = 4;
+ +    bool qsa_disk_mmap = false;
+-+    uint32_t qsa_ram_reserve_mib = 0;
+-+    uint32_t qsa_vram_reserve_mib = 0;
+-+    uint32_t qsa_ram_limit_mib = 0;
+++    llama_memory_budget budget;
+ +    uint32_t qsa_prefetch_mib_s = 0;
+-+    uint32_t qsa_pinned_mib = 0;
+-+    uint32_t qsa_moe_guard_mib = 0;
+-+    uint32_t qsa_fit_kv_mib = 0;
+ +    uint32_t qsa_log_every = 0;
+ +    bool qsa_hot_split = false;
+ +    bool qsa_hot_pack = false;
+@@ -1039,7 +1373,7 @@
+ new file mode 100644
+ --- /dev/null
+ +++ b/src/llama-kv-tier.cpp
+-@@ -0,0 +1,1150 @@
++@@ -0,0 +1,1137 @@
+ +#include "llama-kv-tier.h"
+ +#include "llama-ext.h"
+ +#include "llama-hparams.h"
+@@ -1383,6 +1717,7 @@
+ +    struct device {
+ +        ggml_backend_dev_t dev;
+ +        size_t row_bytes;
+++        size_t fit_target;
+ +    };
+ +    std::vector<device> devices;
+ +    uint32_t last_row = 0;
+@@ -1393,13 +1728,13 @@
+ +    bool stop = false, resetting = false, cancelled = false, prefetch_error = false, computing = false;
+ +    page * pending = nullptr;
+ +    std::vector<char> scratch;
+-+    size_t moe_guard = 0;
+++    size_t mapped_experts = 0;
+ +    const char * pin_state = "";
+ +    uint64_t promoted = 0, useful = 0, unused = 0, discarded = 0, throttled = 0;
+ +    int64_t prefetch_us = 0, activity = 0;
+ +
+ +    size_t reserve() const {
+-+        return size_t(hp.qsa_ram_reserve_mib)*mib + moe_guard;
+++        return hp.budget.host_reserve(mapped_experts);
+ +    }
+ +
+ +    explicit impl(const llama_hparams & hp) : hp(hp) {
+@@ -1712,17 +2047,9 @@
+ +
+ +    void sample(size_t available) {
+ +        ram_free = available;
+-+        const size_t margin = reserve();
+-+        const size_t limit = hp.qsa_ram_limit_mib ? std::min(bytes, size_t(hp.qsa_ram_limit_mib)*mib) : bytes;
+-+        if (!ram_free) {
+-+            budget = budget ? std::min(budget, limit) : limit;
+-+        } else if (ram_free < margin) {
+-+            budget = resident - std::min(resident, margin - ram_free);
+-+        } else if (!cold || ram_free > margin + 128*mib) {
+-+            budget = resident + (ram_free - margin);
+-+        }
+++        const size_t target = hp.budget.pageable(ram_free, reserve(), resident, budget, bytes, cold != 0);
+ +        // Keep a current write page per tensor, even in severe pressure.
+-+        budget = std::max(tensors.size()*unit, std::min(budget, limit)/unit*unit);
+++        budget = std::max(tensors.size()*unit, target/unit*unit);
+ +    }
+ +
+ +    page * candidate(bool active) const {
+@@ -1748,20 +2075,20 @@
+ +            if (stop || resetting || !cold || failed || exposed || blocked || prefetch_error) {
+ +                continue;
+ +            }
+-+            if (hp.qsa_ram_limit_mib && resident + unit > size_t(hp.qsa_ram_limit_mib)*mib) {
+++            if (hp.budget.ram_limit_mib && resident + unit > llama_memory_budget::bytes(hp.budget.ram_limit_mib)) {
+ +                continue;
+ +            }
+ +            lock.unlock();
+ +            const size_t available = llama_get_memory_available();
+ +            lock.lock();
+-+            if (stop || resetting || !cold || !available || available <= reserve() + 128*mib) {
+++            if (stop || resetting || !cold || !available || available <= llama_memory_budget::add(reserve(), llama_memory_budget::growth_margin)) {
+ +                continue;
+ +            }
+ +            sample(available);
+ +            const bool active = computing || ggml_time_us() - activity < 250000;
+-+            const size_t rate = size_t(hp.qsa_prefetch_mib_s)*mib;
+++            const size_t rate = llama_memory_budget::bytes(hp.qsa_prefetch_mib_s);
+ +            // No accumulated credit. Leave bandwidth for inference and the expert reader.
+-+            size_t credit = std::min({ available - reserve() - 128*mib, rate/(active ? 80 : 20), 8*mib });
+++            size_t credit = std::min({ available - reserve() - llama_memory_budget::growth_margin, rate/(active ? 80 : 20), 8*mib });
+ +            while (!stop && !resetting && !failed && !exposed && !blocked && credit >= unit && resident + unit <= budget && cold) {
+ +                if (!active && (computing || ggml_time_us() - activity < 250000)) {
+ +                    break;
+@@ -1841,7 +2168,7 @@
+ +    LLAMA_LOG_INFO("QSA I/O: batch_pages=%zu queue_depth=%zu mmap=%d\n",
+ +            p->batch_pages, p->file.queue_depth(), (int) hp.qsa_disk_mmap);
+ +    LLAMA_LOG_INFO("QSA tier: prefetch=%u MiB/s pinned_limit=%u MiB moe_guard_limit=%u MiB\n",
+-+            hp.qsa_prefetch_mib_s, hp.qsa_pinned_mib, hp.qsa_moe_guard_mib);
+++            hp.qsa_prefetch_mib_s, hp.budget.pinned_mib, hp.budget.moe_guard_mib);
+ +#ifdef _WIN32
+ +    p->base = (char *) VirtualAlloc(nullptr, p->bytes, MEM_RESERVE, PAGE_READWRITE);
+ +#else
+@@ -1858,7 +2185,7 @@
+ +        throw std::runtime_error("failed to reserve address space for QSA KV");
+ +    }
+ +    LLAMA_LOG_INFO("QSA tier: virtual=%.2f MiB page=%zu RAM_reserve=%u MiB VRAM_reserve=%u MiB RAM_cap=%u MiB (0=auto)\n",
+-+            p->bytes/double(mib), p->unit, hp.qsa_ram_reserve_mib, hp.qsa_vram_reserve_mib, hp.qsa_ram_limit_mib);
+++            p->bytes/double(mib), p->unit, hp.budget.ram_reserve_mib, hp.budget.vram_reserve_mib, hp.budget.ram_limit_mib);
+ +}
+ +
+ +llama_kv_tier::~llama_kv_tier() = default;
+@@ -1904,9 +2231,9 @@
+ +    }
+ +}
+ +
+-+void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row) {
+++void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row, size_t fit_target) {
+ +    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+-+        p->devices.push_back({ dev, bytes_per_row });
+++        p->devices.push_back({ dev, bytes_per_row, fit_target });
+ +    }
+ +}
+ +
+@@ -1919,19 +2246,15 @@
+ +    for (auto & device : p->devices) {
+ +        size_t avail = 0, total = 0;
+ +        ggml_backend_dev_memory(device.dev, &avail, &total);
+-+        p->vram_free += avail;
+-+        if (!total) {
+-+            capacity = std::min(capacity, initial ? requested : current);
+-+            continue;
+-+        }
+-+        const size_t reserve = size_t(p->hp.qsa_vram_reserve_mib)*mib + (!current && p->hp.qsa_hot_pack ? 4*mib : 0);
+-+        const size_t reusable = avail + current*device.row_bytes;
+-+        const size_t rows = reusable > reserve ? (reusable - reserve)/device.row_bytes : 0;
+-+        // Require extra headroom to grow again after a reduction.
+-+        if (!initial && rows > current && avail < reserve + 128*mib + (requested - current)*device.row_bytes) {
+-+            capacity = std::min(capacity, current);
+-+        }
+-+        capacity = (uint32_t) std::min<size_t>(capacity, rows/256*256);
+++        p->vram_free = llama_memory_budget::add(p->vram_free, avail);
+++        const auto & policy = p->hp.budget;
+++        const uint32_t rows = total ? policy.hot_rows(avail, device.row_bytes, current, requested, initial, p->hp.qsa_hot_pack, device.fit_target) :
+++                (initial && !policy.enabled ? requested : current);
+++        capacity = std::min(capacity, rows);
+++        if (policy.enabled && (initial || rows < current)) {
+++            LLAMA_LOG_INFO("Memory budget: pool=VRAM stage=kv device=%s free_mib=%.1f reserve_mib=%.1f row_bytes=%zu possible_rows=%u\n",
+++                    ggml_backend_dev_name(device.dev), avail/double(mib), policy.device_margin(device.fit_target)/double(mib), device.row_bytes, rows);
+++        }
+ +    }
+ +    if (initial || capacity != current) {
+ +        LLAMA_LOG_INFO("QSA tier: VRAM free=%.1f MiB hot_rows=%u/%u previous=%u\n",
+@@ -1942,37 +2265,35 @@
+ +
+ +void llama_kv_tier::set_moe(size_t mapped_bytes) {
+ +    std::lock_guard<std::mutex> lock(p->mutex);
+-+    p->moe_guard = std::min(mapped_bytes, size_t(p->hp.qsa_moe_guard_mib)*mib);
+++    p->mapped_experts = mapped_bytes;
+ +    LLAMA_LOG_INFO("QSA tier: unpinned_experts=%.1f MiB extra_ram_guard=%.1f MiB\n",
+-+            mapped_bytes/double(mib), p->moe_guard/double(mib));
+++            mapped_bytes/double(mib), (p->reserve() - llama_memory_budget::bytes(p->hp.budget.ram_reserve_mib))/double(mib));
+ +}
+ +
+ +void llama_kv_tier::estimate_pin_budget(const llama_hparams & hp, size_t paged_bytes, llama_memory_breakdown_data & host) {
+-+    if (!hp.qsa_fit_kv_mib || !paged_bytes) {
+++    if (!hp.budget.fit_kv_mib || !paged_bytes) {
+ +        return;
+ +    }
+ +    // Only the disk-backed K/V above the working set may leave RAM. The index stays resident.
+-+    const uint64_t keep = uint64_t(hp.qsa_fit_kv_mib)*mib;
+-+    const uint64_t reserve = (uint64_t(std::max(4096u, hp.qsa_ram_reserve_mib)) + hp.qsa_moe_guard_mib + hp.qsa_pinned_mib + 128)*mib;
+-+    host.context_spillable = paged_bytes > keep ? size_t(paged_bytes - keep) : 0;
+-+    host.pin_reserve = size_t(std::min<uint64_t>(reserve, SIZE_MAX));
+++    host.context_spillable = hp.budget.spillable(paged_bytes);
+++    host.pin_reserve = hp.budget.host_margin(true);
+ +}
+ +
+ +size_t llama_kv_tier::pinned_budget(size_t allocated, bool has_hot) {
+ +    if (p->steps % 16 != 0) {
+ +        return allocated;
+ +    }
+-+    const size_t requested = size_t(p->hp.qsa_pinned_mib)*mib;
+-+    const size_t threshold = p->reserve() + 128*mib + requested;
+++    const size_t requested = llama_memory_budget::bytes(p->hp.budget.pinned_mib);
+++    const size_t threshold = p->hp.budget.pin_threshold(p->reserve());
+ +    const size_t available = requested && !p->devices.empty() ? llama_get_memory_available() : 0;
+ +    auto decision = [&](const char * state, size_t budget) {
+ +        if (std::strcmp(state, p->pin_state) != 0) {
+ +            p->pin_state = state;
+ +            if (available) {
+ +                LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u available_mib=%.1f reserve_mib=%.1f start_mib=%.1f\n",
+-+                        state, p->hp.qsa_pinned_mib, available/double(mib), p->reserve()/double(mib), threshold/double(mib));
+++                        state, p->hp.budget.pinned_mib, available/double(mib), p->reserve()/double(mib), threshold/double(mib));
+ +            } else {
+-+                LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u\n", state, p->hp.qsa_pinned_mib);
+++                LLAMA_LOG_INFO("QSA pinned policy: state=%s limit_mib=%u\n", state, p->hp.budget.pinned_mib);
+ +            }
+ +        }
+ +        return budget;
+@@ -2016,7 +2337,7 @@
+ +}
+ +
+ +void llama_kv_tier::remember_layer(uint32_t il, const ggml_tensor * k, const ggml_tensor * v) {
+-+    if (p->hp.qsa_prefetch_mib_s || p->hp.qsa_pinned_mib) {
+++    if (p->hp.qsa_prefetch_mib_s || p->hp.budget.pinned_mib) {
+ +        p->selections.push_back({il, k, v, {}});
+ +        p->selections.back().ids.reserve(4096);
+ +    }
+@@ -2218,7 +2539,7 @@
+ +    void trim();
+ +    void log() const;
+ +
+-+    void track(ggml_backend_dev_t dev, size_t bytes_per_row);
+++    void track(ggml_backend_dev_t dev, size_t bytes_per_row, size_t fit_target = 0);
+ +    uint32_t hot_rows(uint32_t current, uint32_t requested, bool initial);
+ +    bool begin(const std::vector<uint32_t> & ids, bool computing = true);
+ +    bool finish();
+@@ -2244,6 +2565,132 @@
+ +private:
+ +    struct impl;
+ +    std::unique_ptr<impl> p;
+++};
++diff --git a/src/llama-memory-budget.h b/src/llama-memory-budget.h
++new file mode 100644
++--- /dev/null
+++++ b/src/llama-memory-budget.h
++@@ -0,0 +1,121 @@
+++#pragma once
+++
+++#include <algorithm>
+++#include <cstddef>
+++#include <cstdint>
+++
+++// One policy per model. Device-local copies never add to the host's available RAM.
+++struct llama_memory_budget {
+++    static constexpr size_t mib = 1024*1024;
+++    static constexpr size_t growth_margin = 128*mib;
+++
+++    bool enabled = false;
+++    uint32_t ram_reserve_mib = 0;
+++    uint32_t vram_reserve_mib = 0;
+++    uint32_t ram_limit_mib = 0;
+++    uint32_t pinned_mib = 0;
+++    uint32_t moe_guard_mib = 0;
+++    uint32_t fit_kv_mib = 0;
+++    uint32_t moe_pin_max_mib = 18432;
+++    size_t pending_compute = 0;
+++
+++    static size_t bytes(uint64_t size_mib) {
+++        return size_mib > SIZE_MAX/mib ? SIZE_MAX : size_t(size_mib)*mib;
+++    }
+++
+++    static size_t remaining(size_t free, size_t cost) {
+++        return free > cost ? free - cost : 0;
+++    }
+++
+++    static size_t add(size_t a, size_t b) {
+++        return a + std::min(b, SIZE_MAX - a);
+++    }
+++
+++    // At fit time, only K/V above the disk tier's working set can leave RAM.
+++    size_t spillable(size_t paged_bytes) const {
+++        return fit_kv_mib ? remaining(paged_bytes, bytes(fit_kv_mib)) : 0;
+++    }
+++
+++    size_t host_margin(bool paged) const {
+++        const uint64_t base = enabled || paged ? std::max(4096u, ram_reserve_mib) : 4096;
+++        return bytes(paged ? base + moe_guard_mib + pinned_mib + 128 : base);
+++    }
+++
+++    size_t device_margin(size_t fit_target) const {
+++        return enabled ? std::max(fit_target, bytes(vram_reserve_mib)) : fit_target;
+++    }
+++
+++    static constexpr int64_t device_guard = 64*mib;
+++
+++    static int64_t device_room(int64_t free, int64_t used, int64_t margin, int64_t shared, int64_t draft) {
+++        return free - used - margin - device_guard - shared - draft;
+++    }
+++
+++    struct host_plan {
+++        size_t spillable;
+++        size_t reserve;
+++        size_t required;
+++    };
+++
+++    host_plan plan_host(size_t weights, size_t context, size_t compute, size_t can_spill, size_t pin_reserve, bool full_history) const {
+++        const size_t spill = full_history ? 0 : std::min(can_spill, context);
+++        const size_t reserve = !full_history && pin_reserve ? pin_reserve : host_margin(false);
+++        return { spill, reserve, add(add(weights, context - spill), add(compute, reserve)) };
+++    }
+++
+++    // A direct load requests all host weights. An mmap load can register whole tensors individually.
+++    bool allow_direct(size_t weights, size_t required, size_t available) const {
+++        return available && required <= available && (!enabled || (moe_pin_max_mib && weights <= bytes(moe_pin_max_mib)));
+++    }
+++
+++    size_t pending_host(size_t paged_bytes) const {
+++        return add(pending_compute, paged_bytes - spillable(paged_bytes));
+++    }
+++
+++    size_t registration(size_t total, size_t free, size_t registered, size_t devices, size_t paged_bytes) const {
+++        const size_t reserve = enabled ? host_margin(paged_bytes > 0) : bytes(moe_guard_mib ? std::max(4096u, ram_reserve_mib) : 4096);
+++        const size_t limit = enabled ? std::min(bytes(moe_pin_max_mib), remaining(total, reserve)) : remaining(total/2, reserve);
+++        const size_t room = remaining(limit/std::max<size_t>(1, devices), registered);
+++        return std::min(room, remaining(remaining(free, reserve), enabled ? pending_host(paged_bytes) : 0));
+++    }
+++
+++    size_t host_reserve(size_t mapped) const {
+++        return add(bytes(ram_reserve_mib), std::min(mapped, bytes(moe_guard_mib)));
+++    }
+++
+++    // The OS free counters already exclude live allocations. Credit only the buffer being resized.
+++    static size_t capacity(size_t free, size_t reserve, size_t current) {
+++        return free < reserve ? remaining(current, reserve - free) : add(current, free - reserve);
+++    }
+++
+++    size_t pageable(size_t free, size_t reserve, size_t resident, size_t previous, size_t history, bool cold) const {
+++        const size_t limit = ram_limit_mib ? std::min(history, bytes(ram_limit_mib)) : history;
+++        if (!free) {
+++            // Without a reading, do not expand into the whole virtual history.
+++            const size_t fallback = enabled && fit_kv_mib ? std::min(limit, bytes(fit_kv_mib)) : limit;
+++            return previous ? std::min(previous, limit) : fallback;
+++        }
+++        const size_t target = capacity(free, reserve, resident);
+++        if (cold && free >= reserve && free - reserve <= growth_margin) {
+++            return std::min({ previous, limit, enabled ? target : SIZE_MAX });
+++        }
+++        return std::min(target, limit);
+++    }
+++
+++    size_t pin_threshold(size_t reserve) const {
+++        return add(reserve, add(growth_margin, bytes(pinned_mib)));
+++    }
+++
+++    uint32_t hot_rows(size_t free, size_t row, uint32_t current, uint32_t requested, bool initial, bool pack, size_t fit_target) const {
+++        const size_t margin = enabled ? device_margin(fit_target) : bytes(vram_reserve_mib);
+++        const size_t reserve = add(margin, !current && pack ? 4*mib : 0);
+++        if (!row || (current && row > SIZE_MAX/current)) {
+++            return 0;
+++        }
+++        const size_t rows = capacity(free, reserve, size_t(current)*row)/row;
+++        if (!initial && rows > current && capacity(free, add(reserve, growth_margin), size_t(current)*row)/row < requested) {
+++            return current;
+++        }
+++        return uint32_t(std::min<size_t>(requested, rows/256*256));
+++    }
+ +};
+ diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+ --- a/src/llama-memory-hybrid-idx.cpp
+@@ -2575,7 +3022,7 @@
+      hparams_idx(model.hparams),
+      mem_idx(filter_idx == nullptr ? nullptr : [&] {
+          // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
+-@@ -63,13 +368,318 @@
++@@ -63,13 +368,319 @@
+          hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+          hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+  
+@@ -2626,7 +3073,8 @@
+ +            }
+ +        }
+ +        for (auto & [dev, bytes] : row_bytes) {
+-+            tier->track(dev, bytes);
+++            const auto it = std::find_if(model.devices.begin(), model.devices.end(), [target = dev](const llama_device & d) { return d.dev == target; });
+++            tier->track(dev, bytes, it == model.devices.end() ? 0 : it->fit_target);
+ +        }
+ +        hot_model = &model;
+ +        capacity = tier->hot_rows(0, capacity, true);
+@@ -2897,7 +3345,7 @@
+  
+  llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+      // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
+-@@ -152,6 +762,19 @@
++@@ -152,6 +763,19 @@
+  void llama_memory_hybrid_idx::clear(bool data) {
+      llama_memory_hybrid::clear(data);
+  
+@@ -2917,7 +3365,7 @@
+      if (mem_idx) {
+          mem_idx->clear(data);
+          mem_idx_stale_set(-1, 0);
+-@@ -161,6 +784,17 @@
++@@ -161,6 +785,17 @@
+  // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
+  // so an edit at p0 leaves every pool that ends before p0 alone.
+  void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0) {
+@@ -2935,7 +3383,7 @@
+      p0 = std::max<llama_pos>(p0, 0);
+  
+      if (seq_id < 0) {
+-@@ -246,6 +880,24 @@
++@@ -246,6 +881,24 @@
+  
+  std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
+      std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
+@@ -2960,7 +3408,7 @@
+  
+      if (mem_idx) {
+          for (const auto & buft_size : mem_idx->memory_breakdown()) {
+-@@ -366,6 +1018,14 @@
++@@ -366,6 +1019,14 @@
+  
+  namespace {
+  
+@@ -2975,7 +3423,7 @@
+  // The last padded pool is always unused.
+  uint32_t kpool_pad(uint32_t n_pool) {
+      return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+-@@ -380,7 +1040,63 @@
++@@ -380,7 +1041,63 @@
+  
+  }
+  
+@@ -3040,7 +3488,7 @@
+  
+  const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
+      GGML_ASSERT(kpool_lay != nullptr);
+-@@ -621,6 +1337,21 @@
++@@ -621,6 +1338,21 @@
+  
+      // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
+      if (res && kpool_track()) {
+@@ -3062,7 +3510,7 @@
+          mem->kpool_layout_update();
+          if (!kpool_st) {
+              kpool_st = std::make_unique<kpool_state>();
+-@@ -650,6 +1381,148 @@
++@@ -650,6 +1382,148 @@
+  
+  const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
+      return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+@@ -3211,7 +3659,7 @@
+  }
+  
+  uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
+-@@ -727,18 +1600,22 @@
++@@ -727,18 +1601,22 @@
+          st.generation = 1;
+      }
+      st.is_new.resize(lay.n_pool_real, 0);
+@@ -3240,7 +3688,7 @@
+              ++st.n_new;
+          }
+      };
+-@@ -915,9 +1792,8 @@
++@@ -915,9 +1793,8 @@
+      }
+  
+      // pools are laid out per sequence
+@@ -3252,7 +3700,7 @@
+  
+      int32_t * pcell = (int32_t *) pool_cells->data;
+      int32_t * pidx  = (int32_t *) pool_idxs->data;
+-@@ -929,15 +1805,17 @@
++@@ -929,15 +1806,17 @@
+          std::fill(npos, npos + 4*n_new_g, 0);
+      }
+  
+@@ -3273,7 +3721,7 @@
+  
+          for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+              const uint32_t j = sq.pools[pi];
+-@@ -970,27 +1848,29 @@
++@@ -970,27 +1849,29 @@
+                  continue;
+              }
+  
+@@ -3309,7 +3757,7 @@
+              }
+              GGML_ASSERT(pad_cell < n_cells);
+              for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1000,7 +1880,6 @@
++@@ -1000,7 +1881,6 @@
+          }
+      }
+  
+@@ -3317,7 +3765,7 @@
+      for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+          pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+          for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1019,13 +1898,19 @@
++@@ -1019,13 +1899,19 @@
+              const llama_pos    p = ubatch->pos[i];
+  
+              T * row = data + (size_t) i*n_pool;
+@@ -3411,6 +3859,38 @@
+      std::set<ggml_tensor *> tensors;
+      size_t size = 0;
+  
++diff --git a/src/llama-model.cpp b/src/llama-model.cpp
++--- a/src/llama-model.cpp
+++++ b/src/llama-model.cpp
++@@ -3803,6 +3803,17 @@
++     return model->lazy_size();
++ }
++
+++void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute) {
+++    auto & budget = model->hparams.budget;
+++    if (!budget.enabled) {
+++        return;
+++    }
+++    budget.pending_compute = host_compute;
+++    for (size_t i = 0; i < model->devices.size() && !margins.empty(); ++i) {
+++        model->devices[i].fit_target = margins[std::min(i, margins.size() - 1)];
+++    }
+++}
+++
++ int32_t llama_model_n_devices(const struct llama_model * model) {
++     return (int32_t)model->devices.size();
++ }
++diff --git a/src/llama-model.h b/src/llama-model.h
++--- a/src/llama-model.h
+++++ b/src/llama-model.h
++@@ -703,6 +703,7 @@
++     bool is_meta;
++
++     ggml_backend_dev_t dev;
+++    size_t fit_target = 0;
++ };
++
++ struct llama_meta_device_get_split_state_userdata {
+ diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+ --- a/src/llama-moe-cache.cpp
+ +++ b/src/llama-moe-cache.cpp
+@@ -3435,6 +3915,18 @@
+          stage & st = it->second;
+  
+          // the workers are idle between uploads
++@@ -901,9 +908,9 @@
++         return ptrs.empty();
++     }
++
++-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
+++    // Share registrations across contexts. Only auto mode can register mmap ranges.
++     // returns the bytes newly pinned by this call
++-    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
+++    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings, size_t paged_bytes) {
++         // -lm mmap and --no-host keep the weights pageable
++         if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
++             return 0;
+ @@ -912,6 +919,7 @@
+          auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+          auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+@@ -3443,19 +3935,48 @@
+              return 0;
+          }
+ 
+-@@ -957,7 +965,10 @@
+-         size_t ram_free;
+-         size_t ram_total;
++@@ -952,32 +960,35 @@
++             return 0;
++         }
++
++-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
++-        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
++-        size_t ram_free;
++-        size_t ram_total;
+++        const auto & budget = model.hparams.budget;
+++        size_t ram_free = 0, ram_total = 0;
+          ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+ -        const size_t margin = 4ull*1024*1024*1024;
+-+        size_t margin = 4ull*1024*1024*1024;
+-+        if (model.hparams.qsa_disk && model.hparams.qsa_moe_guard_mib) {
+-+            margin = std::max(margin, size_t(model.hparams.qsa_ram_reserve_mib)*1024*1024);
+-+        }
+-         size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
++-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+++        if (budget.enabled) {
+++            ram_free = llama_moe_cache_mem_available();
+++        }
+++        size_t n_dev = 1;
+  #ifdef _WIN32
+-         size_t n_dev = 0;
+-@@ -977,7 +988,11 @@
++-        size_t n_dev = 0;
++-        for (const auto & d : model.devices) {
++-            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
++-                n_dev++;
++-            }
++-        }
++-        if (n_dev > 1) {
++-            budget /= n_dev;
++-        }
+++        // WDDM maps each registered range on every initialized GPU of this backend.
+++        n_dev = std::count_if(model.devices.begin(), model.devices.end(), [reg](const llama_device & d) {
+++            return ggml_backend_dev_backend_reg(d.dev) == reg;
+++        });
++ #endif
++-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
++-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+++        const size_t rem = budget.registration(ram_total, ram_free, tab.total_bytes, n_dev, paged_bytes);
+++        if (budget.enabled) {
+++            LLAMA_LOG_INFO("Memory budget: pool=RAM stage=register total_mib=%.1f free_mib=%.1f registered_mib=%.1f pending_mib=%.1f allowance_mib=%.1f devices=%zu\n",
+++                    ram_total/1048576.0, ram_free/1048576.0, tab.total_bytes/1048576.0,
+++                    budget.pending_host(paged_bytes)/1048576.0, rem/1048576.0, n_dev);
+++        }
++
++         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
+          // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
+          size_t n_pinned = 0;
+          for (const auto & [ptr, size] : ranges) {
+@@ -3468,7 +3989,7 @@
+                  break;
+              }
+              if (n_pinned == 0 && ranges.size() > 1) {
+-@@ -991,7 +1006,6 @@
++@@ -991,7 +1002,6 @@
+          }
+          tab.total_bytes += n_pinned;
+ 
+@@ -3476,7 +3997,7 @@
+          if (n_pinned == n_bytes) {
+              LLAMA_LOG_INFO("%s: pinned %.2f MiB of mmap'd weights in place, -lm mmap does not pin them\n", __func__, n_pinned/1024.0/1024.0);
+          } else if (n_pinned > 0) {
+-@@ -1105,6 +1119,9 @@
++@@ -1105,6 +1115,9 @@
+      stats stats_small; // up to 8 tokens per ubatch
+      stats stats_large;
+      stats stats_copy;  // experts copied from the cache for large batches
+@@ -3486,7 +4007,7 @@
+  
+      std::vector<device> devices;
+      std::vector<group> groups;
+-@@ -1164,6 +1181,7 @@
++@@ -1164,6 +1177,7 @@
+          std::atomic<bool>   failed{false};
+      } hp;
+  
+@@ -3494,15 +4015,28 @@
+      std::unique_ptr<moe_cache_reader> reader;
+      std::vector<moe_cache_reader::range> uploads;
+      moe_cache_pins pins;
+-@@ -1217,6 +1235,7 @@
+-     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
++@@ -1214,9 +1228,10 @@
++
++     int32_t n_layer_main = 0; // without the nextn layers
++
++-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+++    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
+              n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+              n_layer_main((int32_t) model.hparams.n_layer()) {
+ +        time_lookups = model.hparams.qsa_log_every != 0;
+          for (size_t i = 0; i < backends.size(); ++i) {
+              const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+              if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+-@@ -1599,6 +1618,7 @@
++@@ -1578,7 +1593,7 @@
++             const size_t mem_before = llama_moe_cache_mem_available();
++             size_t newly_pinned = 0;
++             for (const auto & [reg, experts] : reg_experts) {
++-                newly_pinned += pins.pin(model, reg, experts, mappings);
+++                newly_pinned += pins.pin(model, reg, experts, mappings, paged_bytes);
++             }
++
++             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
++@@ -1599,6 +1614,7 @@
+                      }
+                  }
+              }
+@@ -3510,7 +4044,7 @@
+              if (mapped > 0) {
+                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+                  const size_t mem_after     = llama_moe_cache_mem_available();
+-@@ -2180,6 +2200,18 @@
++@@ -2180,6 +2196,18 @@
+          g.dev.dev_newer = true;
+      }
+  
+@@ -3529,7 +4063,7 @@
+      // copy the state of the cache of group g from the device to the host, if the device changed it
+      void download(group & g) {
+          if (!g.dev.dev_newer) {
+-@@ -2191,13 +2223,11 @@
++@@ -2191,13 +2219,11 @@
+  
+          std::vector<int32_t> map(ggml_nelements(g.dev.map));
+          std::vector<int32_t> lists(ggml_nelements(g.dev.lru));
+@@ -3543,7 +4077,7 @@
+  
+          for (int32_t il : g.layers) {
+              for (int32_t e = 0; e < lru.n_expert; ++e) {
+-@@ -2228,19 +2258,10 @@
++@@ -2228,19 +2254,10 @@
+          }
+  
+          // the lookups within the graph are of small ubatches
+@@ -3564,7 +4098,7 @@
+          g.dev.counts[0] = counts[0];
+          g.dev.counts[1] = counts[1];
+          g.dev.dev_newer = false;
+-@@ -2491,8 +2512,10 @@
++@@ -2491,8 +2508,10 @@
+          const int64_t n_tokens = ggml_nelements(sel)/n_used;
+  
+          ids.resize(ggml_nelements(sel));
+@@ -3575,7 +4109,7 @@
+  
+          if (trace != nullptr) {
+              write_trace(il, n_used);
+-@@ -2522,6 +2545,7 @@
++@@ -2522,6 +2541,7 @@
+          }
+  
+          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+@@ -3583,7 +4117,7 @@
+          size_t bytes = 0;
+          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+              const ggml_tensor * w    = l.experts[ip];
+-@@ -2569,6 +2593,12 @@
++@@ -2569,6 +2589,12 @@
+  
+          // the next copy synchronizes the backend before it changes the slot map again
+          ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+@@ -3596,11 +4130,66 @@
+  
+          return true;
+      }
+-@@ -2996,6 +3026,73 @@
++@@ -2990,11 +3016,125 @@
++     }
++ };
++
++-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
++-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+++llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
+++    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, paged_bytes)) {
++ }
+  
+  llama_moe_cache::~llama_moe_cache() = default;
+- 
+++
+++// Shared experts follow ordinary layer placement. Count their buffers separately from the routed cache.
+++static void log_shared_experts(const llama_model & model) {
+++    size_t layers = 0, gpu_layers = 0, host_layers = 0, mixed_layers = 0, other_layers = 0;
+++    size_t gpu_bytes = 0, host_bytes = 0, other_bytes = 0;
+++    std::unordered_set<const void *> counted;
+++    for (const auto & layer : model.layers) {
+++        bool gpu = false, host = false, other = false;
+++        for (const auto * t : { layer.ffn_gate_inp_shexp, layer.ffn_gate_shexp, layer.ffn_up_shexp, layer.ffn_down_shexp }) {
+++            if (!t) {
+++                continue;
+++            }
+++            if (!t->buffer || !t->data) {
+++                other = true;
+++                continue;
+++            }
+++            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+++            const size_t bytes = counted.insert(t->data).second ? ggml_nbytes(t) : 0;
+++            if (ggml_backend_buffer_is_host(t->buffer) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+++                host = true;
+++                host_bytes += bytes;
+++            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+++                gpu = true;
+++                gpu_bytes += bytes;
+++            } else {
+++                other = true;
+++                other_bytes += bytes;
+++            }
+++        }
+++        if (!gpu && !host && !other) {
+++            continue;
+++        }
+++        ++layers;
+++        if (int(gpu) + int(host) + int(other) > 1) {
+++            ++mixed_layers;
+++        } else if (gpu) {
+++            ++gpu_layers;
+++        } else if (host) {
+++            ++host_layers;
+++        } else {
+++            ++other_layers;
+++        }
+++    }
+++    LLAMA_LOG_INFO("MoE shared: layers=%zu gpu_layers=%zu host_layers=%zu mixed_layers=%zu other_layers=%zu gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
+++            layers, gpu_layers, host_layers, mixed_layers, other_layers, gpu_bytes/1048576.0, host_bytes/1048576.0, other_bytes/1048576.0);
+++}
+++
+ +void llama_moe_cache::log_pins(const llama_model & model, const llama_moe_cache * cache) {
+++    log_shared_experts(model);
+ +    size_t host = 0, registered = 0, cuda_host = 0, graph_layers = 0;
+ +    std::unordered_set<const void *> counted;
+ +    for (const auto & layer : model.layers) {
+@@ -3666,11 +4255,10 @@
+ +        LLAMA_LOG_INFO("MoE cache total: no cached lookups yet\n");
+ +    }
+ +}
+-+
++
+  bool llama_moe_cache::required(const llama_model & model) {
+      for (const auto & layer : model.layers) {
+-         const auto experts = llama_moe_cache_layer_experts(layer);
+-@@ -3033,6 +3130,17 @@
++@@ -3033,6 +3173,17 @@
+      ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+  }
+  
+@@ -3688,7 +4276,7 @@
+  llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+      const int32_t il = layer.il;
+      ggml_context * ctx0 = g.ctx0;
+-@@ -3058,8 +3166,9 @@
++@@ -3058,8 +3209,9 @@
+          g.res->add_input(std::move(input));
+      }
+  
+@@ -3700,7 +4288,7 @@
+      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+          cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+      }
+-@@ -3134,7 +3243,7 @@
++@@ -3134,7 +3286,7 @@
+          // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
+          // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
+          // and a LoRA adds its delta for all the selected experts
+@@ -3729,7 +4317,13 @@
+  };
+  
+  // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
+-@@ -60,6 +63,11 @@
++@@ -55,11 +58,16 @@
++     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
++     // cpu_share is the share of the misses computed on the CPU instead of uploaded
++     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
++-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+++    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes = 0);
++     ~llama_moe_cache();
+  
+      // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+      static bool required(const llama_model & model);
+@@ -3775,7 +4369,7 @@
+  }
+  
+  void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+-@@ -77,6 +93,80 @@
++@@ -77,6 +93,88 @@
+      if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
+          throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
+                                          hparams.indexer_kpool, hparams.indexer_top_k));
+@@ -3795,6 +4389,14 @@
+ +        const uint32_t disk = qwen4exp_retrieval_param("LLAMA_KV_DISK_ENABLE");
+ +        if (disk > 1) {
+ +            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE must be 0 or 1");
+++        }
+++        const uint32_t manage = qwen4exp_retrieval_param("LLAMA_MEMORY_BUDGET", 1);
+++        if (manage > 1) {
+++            throw std::invalid_argument("LLAMA_MEMORY_BUDGET must be 0 or 1");
+++        }
+++        hparams.budget.enabled = manage != 0;
+++        if (manage) {
+++            hparams.budget.moe_pin_max_mib = qwen4exp_retrieval_param("LLAMA_MOE_PIN_MAX_MIB", 18432);
+ +        }
+ +        hparams.qsa_disk = disk && hparams.indexer_kpool;
+ +        if (hparams.qsa_disk) {
+@@ -3805,13 +4407,13 @@
+ +                throw std::invalid_argument("LLAMA_KV_DISK_BATCH_KIB must be 0..4096, LLAMA_KV_DISK_QUEUE_DEPTH 1..16 and LLAMA_KV_DISK_MMAP 0 or 1");
+ +            }
+ +            hparams.qsa_disk_mmap = mapped != 0;
+-+            hparams.qsa_ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
+-+            hparams.qsa_vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
+-+            hparams.qsa_ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
+-+            hparams.qsa_prefetch_mib_s   = qwen4exp_retrieval_param("LLAMA_KV_PREFETCH_MIB_S", 32);
+-+            hparams.qsa_pinned_mib       = qwen4exp_retrieval_param("LLAMA_KV_PINNED_MIB", 32);
+-+            hparams.qsa_moe_guard_mib    = qwen4exp_retrieval_param("LLAMA_KV_MOE_GUARD_MIB", 512);
+-+            hparams.qsa_fit_kv_mib       = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_FIT_KV_MIB", 1024);
+++            hparams.budget.ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
+++            hparams.budget.vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
+++            hparams.budget.ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
+++            hparams.qsa_prefetch_mib_s      = qwen4exp_retrieval_param("LLAMA_KV_PREFETCH_MIB_S", 32);
+++            hparams.budget.pinned_mib       = qwen4exp_retrieval_param("LLAMA_KV_PINNED_MIB", 32);
+++            hparams.budget.moe_guard_mib    = qwen4exp_retrieval_param("LLAMA_KV_MOE_GUARD_MIB", 512);
+++            hparams.budget.fit_kv_mib       = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_FIT_KV_MIB", 1024);
+ +        }
+ +        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS", hparams.qsa_disk ? 16640 : 0);
+ +        if (hparams.qsa_disk && !hparams.qsa_hot_rows) {
+@@ -3856,7 +4458,7 @@
+      }
+      // the reference groups the visible tokens in cache order and always keeps the tail
+      hparams.indexer_kpool_row         = 2; // raw key | pooled key
+-@@ -871,11 +961,13 @@
++@@ -871,11 +969,13 @@
+          return res;
+      }
+  
+@@ -3875,7 +4477,7 @@
+      }
+  
+      // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+-@@ -884,11 +976,11 @@
++@@ -884,11 +984,11 @@
+      // the query tile of the flash attention kernels
+      // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+      // the growing graphs of a prompt then re-plan it at every ubatch
+@@ -3889,7 +4491,7 @@
+      }
+  
+      ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+-@@ -938,7 +1030,7 @@
++@@ -938,7 +1038,7 @@
+      inp->n_new = mctx_hyb->get_n_kpool_new();
+      // the top blocks plus the tail
+      inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+@@ -3898,7 +4500,7 @@
+  
+      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+      ggml_set_input(inp->new_pool_idxs);
+-@@ -1020,6 +1112,10 @@
++@@ -1020,6 +1120,10 @@
+      return res;
+  }
+  
+@@ -3909,7 +4511,7 @@
+  // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
+  // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
+  // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
+-@@ -1052,14 +1148,30 @@
++@@ -1052,14 +1156,30 @@
+      auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+  
+      // pool only the blocks this ubatch completes or regroups
+@@ -3944,7 +4546,7 @@
+      }
+      pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+      pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+-@@ -1073,6 +1185,9 @@
++@@ -1073,6 +1193,9 @@
+      // the older pools come from the rows earlier ubatches wrote
+      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+@@ -3954,7 +4556,7 @@
+      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+      cb(pooled, "indexer_k", il);
+  
+-@@ -1137,12 +1252,19 @@
++@@ -1137,12 +1260,19 @@
+      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+      // which is the lightning indexer with every head weight set to that scale
+      ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+@@ -3974,7 +4576,7 @@
+  
+      // flash attention requires an f16 mask
+      const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-@@ -1154,7 +1276,7 @@
++@@ -1154,7 +1284,7 @@
+          GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+  
+          const int64_t n_group = inp_kpool->n_group;
+@@ -3983,7 +4585,7 @@
+  
+          *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                  inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
+-@@ -1164,9 +1286,13 @@
++@@ -1164,9 +1294,13 @@
+                  inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+          cb(sel, "indexer_sel", il);
+  
+@@ -4000,7 +4602,7 @@
+  
+          return sel;
+      }
+-@@ -1176,7 +1302,12 @@
++@@ -1176,7 +1310,12 @@
+  
+          ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+@@ -4014,7 +4616,7 @@
+          cb(sel, "indexer_sel", il);
+  
+          return sel;
+-@@ -1266,19 +1397,16 @@
++@@ -1266,19 +1405,16 @@
+  
+      const auto * mctx_cur = inp->mctx;
+  
+@@ -4039,7 +4641,7 @@
+      ggml_tensor * cur = nullptr;
+      if (sel_rows) {
+          // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
+-@@ -1294,7 +1422,34 @@
++@@ -1294,7 +1430,34 @@
+          q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+          cb(q, "q_qsa", il);
+  
+@@ -4075,7 +4677,7 @@
+          cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+      } else {
+          // the selection replaces the kq_mask: split it into the streams of the K view
+-@@ -1303,7 +1458,7 @@
++@@ -1303,7 +1466,7 @@
+          sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+          cb(sel, "kq_mask_qsa", il);
+  
+@@ -4324,7 +4926,7 @@
+ new file mode 100644
+ --- /dev/null
+ +++ b/tests/test-kv-tier.cpp
+-@@ -0,0 +1,264 @@
++@@ -0,0 +1,345 @@
+ +#include "../src/llama-ext.h"
+ +#include "../src/llama-hparams.h"
+ +#include "../src/llama-impl.h"
+@@ -4372,26 +4974,105 @@
+ +    return std::strtod(snapshot.c_str() + i + std::strlen(key), nullptr);
+ +}
+ +
+++static void test_memory_budget() {
+++    llama_hparams hp = {};
+++    auto & b = hp.budget;
+++    b.enabled = true;
+++    b.ram_reserve_mib = 4096;
+++    b.vram_reserve_mib = 512;
+++    b.moe_guard_mib = 512;
+++    b.pinned_mib = 32;
+++    b.fit_kv_mib = 1024;
+++    GGML_ASSERT(b.add(SIZE_MAX, 1) == SIZE_MAX);
+++    GGML_ASSERT(b.capacity(SIZE_MAX, 0, 1) == SIZE_MAX);
+++    GGML_ASSERT(b.capacity(1, 9, 2) == 0);
+++    GGML_ASSERT(b.device_margin(128*mib) == 512*mib);
+++    GGML_ASSERT(b.device_margin(1024*mib) == 1024*mib);
+++#if SIZE_MAX > UINT32_MAX
+++    const size_t weights = 18432*mib, total = 32768*mib;
+++    const auto plan = b.plan_host(weights, 7255*mib, 160*mib, 4736*mib, 4768*mib, false);
+++    GGML_ASSERT(plan.required == 25879*mib && plan.spillable == 4736*mib);
+++    const auto draft = b.plan_host(weights, 7255*mib, 160*mib, 4736*mib, 4768*mib, true);
+++    GGML_ASSERT(draft.required == (18432 + 7255 + 160 + 4096)*mib && draft.spillable == 0);
+++    GGML_ASSERT(b.device_room(4096*mib, 2048*mib, 1024*mib, 0, 0) == 960*mib);
+++    GGML_ASSERT(b.device_room(4096*mib, 2048*mib, 1024*mib, 1024*mib, 0) == -64*int64_t(mib));
+++    b.pending_compute = 160*mib;
+++    GGML_ASSERT(b.allow_direct(weights, 25879*mib, 25879*mib));
+++    GGML_ASSERT(!b.allow_direct(weights, 25879*mib, 25878*mib));
+++    GGML_ASSERT(!b.allow_direct(weights + 1, 25879*mib, total));
+++    GGML_ASSERT(!b.allow_direct(weights, weights, 0));
+++    GGML_ASSERT(b.registration(total, 25000*mib, 0, 1, 5760*mib) == weights);
+++    GGML_ASSERT(b.registration(total, 25000*mib, 32*mib, 2, 5760*mib) == weights/2 - 32*mib);
+++    GGML_ASSERT(b.registration(total, 16000*mib, 0, 1, 5760*mib) == (16000 - 4768 - 160 - 1024)*mib);
+++    GGML_ASSERT(b.registration(total, 5000*mib, 0, 1, 5760*mib) == 0);
+++    GGML_ASSERT(b.registration(total, 0, 0, 1, 0) == 0);
+++    GGML_ASSERT(b.registration(0, total, 0, 1, 0) == 0);
+++    b.moe_pin_max_mib = 0;
+++    GGML_ASSERT(b.registration(total, total, 0, 1, 0) == 0 && !b.allow_direct(weights, weights, total));
+++    b.enabled = false;
+++    GGML_ASSERT(b.registration(total, total, 0, 1, 0) == 12288*mib);
+++    GGML_ASSERT(b.allow_direct(weights, weights, total));
+++    GGML_ASSERT(b.device_margin(128*mib) == 128*mib);
+++    b.enabled = true;
+++#endif
+++    // The free counter excludes live pages. Reclaim only the shortfall.
+++    GGML_ASSERT(b.pageable(400*mib, 512*mib, 256*mib, 1024*mib, 2048*mib, true) == 144*mib);
+++    GGML_ASSERT(b.pageable(512*mib, 512*mib, 256*mib, 1024*mib, 2048*mib, true) == 256*mib);
+++    GGML_ASSERT(b.pageable(1024*mib, 512*mib, 256*mib, 0, 2048*mib, true) == 768*mib);
+++    GGML_ASSERT(b.pageable(0, 512*mib, 0, 0, 2048*mib, false) == 1024*mib);
+++    b.ram_limit_mib = 96;
+++    GGML_ASSERT(b.pageable(1024*mib, 512*mib, 256*mib, 0, 2048*mib, true) == 96*mib);
+++
+++    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+++    ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 256);
+++    llama_kv_tier tier(ctx.get(), hp);
+++    size_t free_mib[] = { 2048, 1152 };
+++    ggml_backend_device devices[2] = {};
+++    for (int i = 0; i < 2; ++i) {
+++        auto & dev = devices[i];
+++        dev.context = &free_mib[i];
+++        dev.iface.get_name = [](ggml_backend_dev_t) { return "Mock"; };
+++        dev.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+++        dev.iface.get_memory = [](ggml_backend_dev_t d, size_t * free, size_t * total) {
+++            *free = *static_cast<size_t *>(d->context)*mib;
+++            *total = 3072*mib;
+++        };
+++        tier.track(&dev, mib/4, i ? 1024*mib : 0);
+++    }
+++    available = 1;
+++    GGML_ASSERT(tier.hot_rows(0, 1024, true) == 512);
+++    available = 2048*mib;
+++    GGML_ASSERT(tier.hot_rows(0, 1024, true) == 512);
+++    free_mib[1] = 960;
+++    GGML_ASSERT(tier.hot_rows(512, 1024, false) == 256);
+++    free_mib[1] = 0;
+++    GGML_ASSERT(tier.hot_rows(256, 1024, false) == 0);
+++    free_mib[1] = 1407;
+++    GGML_ASSERT(tier.hot_rows(0, 1024, false) == 0);
+++    free_mib[1] = 1408;
+++    GGML_ASSERT(tier.hot_rows(0, 1024, false) == 1024);
+++}
+++
+ +static void test_pin_budget() {
+ +    llama_hparams hp = {};
+-+    hp.qsa_ram_reserve_mib = 1024;
+-+    hp.qsa_moe_guard_mib = 512;
+-+    hp.qsa_pinned_mib = 32;
+++    hp.budget.ram_reserve_mib = 1024;
+++    hp.budget.moe_guard_mib = 512;
+++    hp.budget.pinned_mib = 32;
+ +#if SIZE_MAX > UINT32_MAX
+ +    llama_memory_breakdown_data host;
+ +    host.context = (5760 + 1440)*mib;
+ +    llama_kv_tier::estimate_pin_budget(hp, 5760*mib, host);
+ +    GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 0);
+-+    hp.qsa_fit_kv_mib = 1024;
+++    hp.budget.fit_kv_mib = 1024;
+ +    llama_kv_tier::estimate_pin_budget(hp, 0, host);
+ +    GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 0);
+ +    llama_kv_tier::estimate_pin_budget(hp, 5760*mib, host);
+ +    GGML_ASSERT(host.context_spillable == 4736*mib && host.pin_reserve == 4768*mib);
+ +    GGML_ASSERT(host.context == 7200*mib && host.total() == host.context);
+-+    hp.qsa_ram_reserve_mib = 6144;
+++    hp.budget.ram_reserve_mib = 6144;
+ +    llama_kv_tier::estimate_pin_budget(hp, 512*mib, host);
+ +    GGML_ASSERT(host.context_spillable == 0 && host.pin_reserve == 6816*mib);
+-+    hp.qsa_ram_reserve_mib = 1024;
+++    hp.budget.ram_reserve_mib = 1024;
+ +#endif
+ +    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+ +    ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 256);
+@@ -4416,7 +5097,7 @@
+ +    check(1696, true, 0, 32, "eligible");
+ +    check(1536, true, 31, 31, "active");
+ +    check(1535, true, 31, 0, "release_low_ram");
+-+    hp.qsa_pinned_mib = 0;
+++    hp.budget.pinned_mib = 0;
+ +    check(2048, true, 0, 0, "disabled");
+ +}
+ +
+@@ -4424,7 +5105,7 @@
+ +    llama_hparams hp = {};
+ +    hp.qsa_disk_batch_kib = batch_kib;
+ +    hp.qsa_disk_mmap = mapped;
+-+    hp.qsa_ram_reserve_mib = 1024;
+++    hp.budget.ram_reserve_mib = 1024;
+ +    available = 512*mib;
+ +    constexpr size_t n = 2048;
+ +    ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+@@ -4489,13 +5170,15 @@
+ +}
+ +
+ +int main() {
+++    test_memory_budget();
+ +    test_pin_budget();
+ +    test_io(0, false);
+ +    test_io(256, false);
+ +    test_io(256, true);
+ +    llama_hparams hp = {};
+-+    hp.qsa_ram_reserve_mib = 1024;
+-+    hp.qsa_moe_guard_mib = 512;
+++    hp.budget.ram_reserve_mib = 1024;
+++    hp.budget.moe_guard_mib = 512;
+++    hp.budget.enabled = true;
+ +    hp.qsa_prefetch_mib_s = 16;
+ +    ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+ +    auto * k = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 1024, 2048);
+@@ -4659,6 +5342,14 @@
+                  if ((int) embd.size() == params.n_batch) {
+                      break;
+                  }
++@@ -948,6 +983,7 @@
++
++     LOG("\n\n");
++     common_perf_print(ctx, smpl);
+++    common_log_flush(common_log_main());
++
++     llama_backend_free();
++
+ diff --git a/tools/llama-bench/README.md b/tools/llama-bench/README.md
+ --- a/tools/llama-bench/README.md
+ +++ b/tools/llama-bench/README.md
+@@ -4673,7 +5364,15 @@
+ diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+ --- a/tools/llama-bench/llama-bench.cpp
+ +++ b/tools/llama-bench/llama-bench.cpp
+-@@ -376,6 +376,9 @@
++@@ -26,6 +26,7 @@
++ #include "fit.h"
++ #include "ggml.h"
++ #include "llama.h"
+++#include "../../src/llama-ext.h"
++ #include "log.h"
++
++ #ifdef _WIN32
++@@ -376,6 +377,9 @@
+      bool                             no_warmup;
+      output_formats                   output_format;
+      output_formats                   output_format_stderr;
+@@ -4683,7 +5382,7 @@
+  };
+  
+  static const cmd_params cmd_params_defaults = {
+-@@ -462,6 +465,7 @@
++@@ -462,6 +466,7 @@
+      printf("  -n, --n-gen <n>                                   (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
+      printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
+      printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
+@@ -4691,7 +5390,7 @@
+      printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
+      printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
+      printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
+-@@ -471,6 +475,8 @@
++@@ -471,6 +476,8 @@
+      printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
+      printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
+      printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+@@ -4700,7 +5399,7 @@
+      printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+      printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
+      printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
+-@@ -589,6 +595,18 @@
++@@ -589,6 +596,18 @@
+                  }
+                  auto p = parse_int_range(argv[i]);
+                  params.n_depth.insert(params.n_depth.end(), p.begin(), p.end());
+@@ -4719,7 +5418,7 @@
+              } else if (arg == "-b" || arg == "--batch-size") {
+                  if (++i >= argc) {
+                      invalid_param = true;
+-@@ -699,6 +717,28 @@
++@@ -699,6 +718,28 @@
+                  }
+                  auto p = parse_int_range(argv[i], /*allow_negative=*/true);
+                  params.n_gpu_layers.insert(params.n_gpu_layers.end(), p.begin(), p.end());
+@@ -4748,7 +5447,7 @@
+              } else if (arg == "-ncmoe" || arg == "--n-cpu-moe") {
+                  if (++i >= argc) {
+                      invalid_param = true;
+-@@ -1209,6 +1249,8 @@
++@@ -1209,6 +1250,8 @@
+      bool               repack;
+      size_t             fit_target;
+      uint32_t           fit_min_ctx;
+@@ -4757,7 +5456,7 @@
+  
+      llama_model_params to_llama_mparams() const {
+          llama_model_params mparams = llama_model_default_params();
+-@@ -1286,6 +1328,8 @@
++@@ -1286,6 +1329,8 @@
+          cparams.embeddings      = embeddings;
+          cparams.op_offload      = !no_op_offload;
+          cparams.swa_full        = false;
+@@ -4766,7 +5465,7 @@
+  
+          return cparams;
+      }
+-@@ -1357,6 +1401,8 @@
++@@ -1357,6 +1402,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4775,7 +5474,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1395,6 +1441,8 @@
++@@ -1395,6 +1442,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4784,7 +5483,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1433,6 +1481,8 @@
++@@ -1433,6 +1482,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4793,7 +5492,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1476,6 +1526,8 @@
++@@ -1476,6 +1527,8 @@
+      bool                     repack;
+      size_t                   fit_target;
+      uint32_t                 fit_min_ctx;
+@@ -4802,7 +5501,7 @@
+      int                      n_prompt;
+      int                      n_gen;
+      int                      n_depth;
+-@@ -1517,6 +1569,8 @@
++@@ -1517,6 +1570,8 @@
+          repack         = inst.repack;
+          fit_target     = inst.fit_target;
+          fit_min_ctx    = inst.fit_min_ctx;
+@@ -4811,7 +5510,7 @@
+          n_prompt       = inst.n_prompt;
+          n_gen          = inst.n_gen;
+          n_depth        = inst.n_depth;
+-@@ -1576,6 +1630,7 @@
++@@ -1576,6 +1631,7 @@
+              "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+              "embeddings",
+              "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+@@ -4819,7 +5518,7 @@
+              "n_prompt",       "n_gen",          "n_depth",
+              "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+          };
+-@@ -1589,14 +1644,14 @@
++@@ -1589,14 +1645,14 @@
+              field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
+              field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
+              field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
+@@ -4836,7 +5535,7 @@
+              return FLOAT;
+          }
+          if (field == "load_mode" || field == "lazy_mode") {
+-@@ -1676,6 +1731,8 @@
++@@ -1676,6 +1732,8 @@
+                                              std::to_string(repack),
+                                              std::to_string(fit_target),
+                                              std::to_string(fit_min_ctx),
+@@ -4845,7 +5544,7 @@
+                                              std::to_string(n_prompt),
+                                              std::to_string(n_gen),
+                                              std::to_string(n_depth),
+-@@ -2011,6 +2068,10 @@
++@@ -2011,6 +2069,10 @@
+          }
+          if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
+              fields.emplace_back("fit_min_ctx");
+@@ -4856,7 +5555,7 @@
+          }
+          fields.emplace_back("test");
+          fields.emplace_back("t/s");
+-@@ -2297,6 +2358,15 @@
++@@ -2297,6 +2359,15 @@
+          auto mparams = inst.to_llama_mparams();
+          auto cparams = inst.to_llama_cparams();
+ 
+@@ -4872,7 +5571,7 @@
+          bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
+                        inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
+ 
+-@@ -2311,17 +2381,15 @@
++@@ -2311,17 +2382,15 @@
+                  prev_inst = nullptr;
+              }
+ 
+@@ -4892,7 +5591,15 @@
+ 
+              common_fit_params({ inst.model }, &mparams, &cparams,
+                  fit_tensor_split.data(),
+-@@ -2456,10 +2524,17 @@
++@@ -2346,6 +2415,7 @@
++             prev_inst = &inst;
++         }
++
+++        llama_model_set_memory_targets(lmodel, { inst.fit_target * 1024 * 1024 }, 0);
++         llama_context * ctx = llama_init_from_model(lmodel, cparams);
++
++         // a model without memory reads a prompt in one ubatch
++@@ -2456,10 +2526,17 @@
+                          exit(1);
+                      }
+  

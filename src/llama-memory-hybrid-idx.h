@@ -86,6 +86,8 @@ public:
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
     bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
     void log_hot_stats() const;
+    void use_host_rows();
+    bool rebalance_hot(ggml_backend_sched_t sched);
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -122,11 +124,23 @@ public:
 
 private:
     friend class llama_memory_hybrid_idx_context;
+    struct qsa_warm;
     struct qsa_hot;
+    std::map<int32_t, std::unique_ptr<qsa_warm>> warm;
+    ggml_backend_buffer_ptr pinned_stage;
+    size_t pinned_bytes = 0;
+    bool pinned_unavailable = false;
+    uint32_t pinned_retry = 0;
+    uint32_t pinned_delay = 256;
+    void defer_pinned(const char * reason);
+    void update_pinned(size_t budget);
+    void seed_hot();
     std::map<int32_t, std::unique_ptr<qsa_hot>> hot;
     llama_memory_bufs hot_bufs;
     std::vector<char> hot_staging;
     size_t hot_staging_size() const;
+    const llama_model * hot_model = nullptr;
+    void allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v);
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -213,6 +227,7 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
+    bool finish_tier() const;
     void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
 
     static constexpr uint32_t max_qsa_chunks = 32;

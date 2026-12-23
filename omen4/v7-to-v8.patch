@@ -1,0 +1,3302 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # llama.cpp
+ 
+-**暗影精灵 4 · Qwen4 V7**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [分级缓存测试数据](omen4/kvmem-v7.csv)
++**暗影精灵 4 · Qwen4 V8**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [V8 分层回归测试](omen4/test-tier.cmake) · [V7 分级缓存测试数据](omen4/kvmem-v7.csv)
+ 
+ 本分支支持 Qwen4Exp 的 CPU/GPU 分级 KV、分段注意力和实验性 CUDA 打包上传。首次使用建议先走中文指南里的本机配置，再用同一段长文本对照测试。GTX 1050 Ti 的实际吞吐量仍需实机验证。
+ 
+diff --git a/omen4/README.md b/omen4/README.md
+--- a/omen4/README.md
++++ b/omen4/README.md
+@@ -1,6 +1,16 @@
+ # Qwen4-35B-A3B on an OMEN 4
+ 
+ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
++
++## V8 - Adaptive QSA paging
++
++The complete V8 source is in the ZIP. For a V7 checkout at `a761107`, apply `omen4/v7-to-v8.patch` once and rebuild. See the [Windows guide](README.zh-CN.md) for the full configuration and the [regression script](test-tier.cmake) for the RAM, eviction and write failure checks.
++
++Set `LLAMA_KV_DISK_ENABLE=1` for single-stream Qwen4Exp with Flash Attention. Leave `LLAMA_QSA_HOT_ROWS` unset for 16640 or choose a positive multiple of 256. Every 16 microbatches the runtime checks GPU headroom and available RAM. The default reserves are 512 MiB for VRAM and 4096 MiB for RAM. Adjust them with `LLAMA_KV_DISK_VRAM_RESERVE_MIB` and `LLAMA_KV_DISK_RAM_RESERVE_MIB`. Shrinking GPU slots releases their buffers. Low VRAM alone does not trigger disk writes.
++
++`LLAMA_KV_DISK_CACHE_MIB=0` follows available RAM. A positive number caps the resident QSA history in MiB, subject to the active working set and bounded write bursts. The index remains in RAM. Use `LLAMA_KV_DISK_PATH` to select an existing private SSD directory. A private unencrypted temporary file is created on demand and removed on full cache clear or destruction. Reads and writes are synchronous. A failed write leaves the page in RAM. A failed read fails inference.
++
++Compare `"-DPROFILES=tier;tier_disk"` in the command below. Pass disk settings to CMake without the `LLAMA_` prefix. The additional `cache.csv` columns record the last sampled budget, resident and cold bytes in MiB, logical I/O counts and time. OS caching can satisfy file requests. A small cap can substantially increase random reads. Disable paging with `LLAMA_KV_DISK_ENABLE=0` to reproduce the V7 examples.
+ 
+ ## V7 - Bounded QSA attention and optional packed KV uploads
+ 
+diff --git a/omen4/README.zh-CN.md b/omen4/README.zh-CN.md
+--- a/omen4/README.zh-CN.md
++++ b/omen4/README.zh-CN.md
+@@ -2,17 +2,15 @@
+ 
+ 适用配置为 Windows x64、支持 AVX2 的 CPU、32 GB DDR4 和 GTX 1050 Ti 4 GB。示例使用 Qwen4-35B-A3B IQ4_XS 分片、Repair LoRA、Q4_0 K/V、单路服务。先确认启动日志中出现 `arch=qwen4exp` 和 `row_lists=on`。仅凭模型文件名无法判断它是否带有 QSA。
+ 
+-**先跑通，再比较。** 首次启动用 32,768 上下文，确认模型、LoRA 和 GPU 都正常后再试 510,000。原生 QSA 保留完整历史的候选范围。V7 可以让主机保存全量 KV 和索引，GPU 只缓存近期访问的部分行。目标机器上的 1M 实际输入与 20 token/s 仍待验证。
++**先跑通，再比较。** 首次启动用 32,768 上下文，确认模型、LoRA 和 GPU 都正常后再试 510,000。原生 QSA 保留完整历史的候选范围。V8 增加可选的动态分层。GPU 热槽随剩余显存变化，主存压力决定冷 KV 是否写入临时文件。目标机器上的 1M 实际输入与 20 token/s 仍待验证。
+ 
+ ## 1. 编译和更新
+ 
+ 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
+ 
+-在 PowerShell 中执行以下命令。已有克隆时进入仓库执行 `git pull --ff-only origin master` 即可。当前分支已包含 V7，无需另打补丁。
++使用 V8 完整源码包时，解压后在含有根目录 CMakeLists.txt 的目录打开 PowerShell。已有 V7 版本 `a761107` 的用户可以将 `v7-to-v8.patch` 放进 `omen4`，在根目录先运行 `git apply --check omen4/v7-to-v8.patch`，成功后执行 `git apply omen4/v7-to-v8.patch`。两种方式任选其一。用 `Test-Path .\src\llama-kv-tier.cpp` 确认拿到了新版。
+ 
+ ```powershell
+-git clone --branch master https://github.com/lining79355504/llm-run-on-any-device.git
+-Set-Location llm-run-on-any-device
+ cmake --version
+ nvcc --version
+ nvidia-smi
+@@ -23,7 +21,7 @@
+   -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=ON `
+   -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF
+ cmake --build build-cuda --config Release --parallel 3 `
+-  --target llama-server llama-completion llama-bench llama-fit-params test-backend-ops
++  --target llama-server llama-completion llama-bench llama-fit-params test-backend-ops test-llama-context
+ & '.\build-cuda\bin\Release\llama-server.exe' --list-devices
+ ```
+ 
+@@ -49,13 +47,19 @@
+ $env:LLAMA_QSA_HOT_SPLIT = '1'
+ $env:LLAMA_QSA_HOT_PACK = '0'
+ $env:LLAMA_QSA_LOG_EVERY = '16'
++$env:LLAMA_KV_DISK_ENABLE = '1'
++$env:LLAMA_KV_DISK_PATH = Join-Path $env:LOCALAPPDATA 'llama-kv'
++New-Item -ItemType Directory -Path $env:LLAMA_KV_DISK_PATH -Force | Out-Null
++$env:LLAMA_KV_DISK_RAM_RESERVE_MIB = '4096'
++$env:LLAMA_KV_DISK_VRAM_RESERVE_MIB = '512'
++$env:LLAMA_KV_DISK_CACHE_MIB = '0'
+ $env:LLAMA_MOE_CACHE_LORA_SPLIT = '1'
+ 
+ & $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
+   -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit --moe-cache-cpu-share 0.4 `
+   -t 4 -c $ctx -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 `
+   --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 |
+-  Tee-Object -FilePath .\omen-v7.log
++  Tee-Object -FilePath .\omen-v8.log
+ ```
+ 
+ 另开一个 PowerShell 窗口，确认 `/health` 返回正常，再发送一个短请求。
+@@ -92,7 +96,12 @@
+ 
+ | 环境变量 | 脚本设置 | 默认值 | 调整依据 |
+ | --- | --- | --- | --- |
+-| `LLAMA_QSA_HOT_ROWS` | `KV_HOT_ROWS` | 0 | 0 沿用普通 KV 放置。正数须为 256 的倍数，每个分配到设备的 QSA 层单独使用这份行数。分级需要 FA、KV 卸载和单一 KV 流。 |
++| `LLAMA_KV_DISK_ENABLE` | `KV_DISK_ENABLE` | 0 | 1 开启 V8 自动分层，0 关闭。仅适用于 Qwen4Exp 单流 QSA 和行式 FA。|
++| `LLAMA_KV_DISK_PATH` | `KV_DISK_PATH` | 系统临时目录 | 已存在、允许写入的本地目录。建议使用有充足空间的 SSD。 |
++| `LLAMA_KV_DISK_RAM_RESERVE_MIB` | `KV_DISK_RAM_RESERVE_MIB` | 4096 | 希望留给系统和其他程序的可用物理内存。提高它会更早下沉。 |
++| `LLAMA_KV_DISK_VRAM_RESERVE_MIB` | `KV_DISK_VRAM_RESERVE_MIB` | 512 | 按 GPU 后端报告的可用显存调整热槽。提高它会减少热槽。 |
++| `LLAMA_KV_DISK_CACHE_MIB` | `KV_DISK_CACHE_MIB` | 0 | 主存内可分页 K/V 的软上限，0 自动。测试可设 256，日常建议 0。 |
++| `LLAMA_QSA_HOT_ROWS` | `KV_HOT_ROWS` | 0 | V8 分层开启且未指定时使用 16640。显式指定 0 需要先关闭 V8。正数须为 256 的倍数，每个分配到设备的 QSA 层单独使用这份行数。分级需要 FA、KV 卸载和单一 KV 流。 |
+ | `LLAMA_QSA_HOT_SPLIT` | `KV_HOT_SPLIT` | 1 | 启用热缓存后按容量拆分注意力，保留 FFN 微批次。单列表装不下或需要超过 32 段时回退 CPU。设 0 恢复 V6 的整批容量检查。 |
+ | `LLAMA_QSA_HOT_PACK` | `KV_HOT_PACK` | 0 | 实验功能。设 1 在支持的 CUDA 后端打包零散缺失行，每行附加 4 字节槽号，每设备共享 4 MiB 暂存。连续目标区间仍直接复制。 |
+ | `LLAMA_QSA_LOG_EVERY` | `QSA_LOG_EVERY` | 32 | 每 N 个微批次采样，单 token 和多 token 切换时也采样。1 适合排查，0 关闭周期采样及分段计时。 |
+@@ -107,13 +116,23 @@
+ 
+ **为什么示例用 16,640 行？** 若日志显示 `block=4 budget=2048`，8 个查询的最坏上界为 `8 * (2048 + 3)` 行，向上按 256 对齐后为 16,640。按 10 个 QSA 层、2 个 KV 头、头宽 256、Q4_0 K/V 估算，热槽约占 91.4 MiB。另计权重、索引、工作区、映射表和专家缓存。主存仍随上下文增长。可对照 8,192 或 32,768 行。
+ 
++### V8 在什么情况下写盘
++
++- GPU 缓存可重建的 K/V 副本。启动时和运行中每 16 个微批检查显存，按所有 QSA 层的实际行宽计算热槽数，按 256 行对齐。显存不足会缩容，必要时在 CPU 上计算稀疏注意力。恢复时会等到显存能容纳请求的容量并多出 128 MiB。切换会同步后端并重建热缓存，热槽命中计数重新开始。显存紧张本身不会触发写盘。
++- 主存保留 QSA 索引、最近写入的页和最近访问的 K/V。按实际写入提交内存，每 16 个微批更新一次预算。可用内存比预留值少 600 MiB 时，目标是从现有驻留页中释放约 600 MiB，受可回收量、可选上限和页对齐影响。Windows 按至少 8 KiB 的页管理，写成功后通过 `MEM_DECOMMIT` 释放。每个微批结束最多新写 8 MiB，已有有效副本的页可以直接回收。工作集在一次计算期间可能超过目标。
++- RAM 余量恢复后按需回温，已选中且 GPU 缺失的行才需要查主存或回读。CPU 回退也只加载行列表涉及的页。读写同步，临时文件使用操作系统文件缓存。索引、模型权重、专家、循环状态及其他工作区另计。进程总内存、系统缓存和磁盘文件大小都可能超过 `KV_DISK_CACHE_MIB`。
++- 临时文件在首次下沉时创建，包含未加密的 KV。建议使用本机受限目录。清空整个上下文或释放实例时删除文件，单独移除序列不会立即缩小文件。写失败时停止下沉并保留 RAM 数据，读失败时本次推理报错，需要清空上下文或重启。
++- 初次运行保留 `CACHE_MIB=0` 和原生选块。设置很低的主存上限会增加小块随机读取，拖慢长提示和生成。可将 `LLAMA_KV_DISK_ENABLE` 设回 0 并保留热槽，恢复 V7 双层策略。
++
++`QSA tier total` 的 `ram_free`、`vram_free` 为采样余量，`budget` 为当前主存目标，`resident` 为驻留的逻辑页大小，`cold` 为仅保存在文件的页大小，`file` 还包括已回温页的磁盘副本，单位均为 MiB。`read_bytes/write_bytes` 为累计文件请求量，可能命中系统文件缓存。`read_ms/write_ms` 为这些调用的累计耗时。`blocked=1` 表示无法继续下沉。计数不等同于 SSD 物理读写量。预留很长上下文且实际只输入少量文本时，`cold=0` 是正常结果。
++
+ ## 5. 用同一模型和 LoRA 做对照
+ 
+ 停止现有服务，在保留 `$model` 和 `$lora` 的窗口运行 [compare.cmake](compare.cmake)。脚本依次启动 `llama-completion`，固定采样种子、模型、LoRA、K/V 精度和文本。先用短输入检查流程，再用超过热槽数的提示观察替换。
+ 
+ ```powershell
+ cmake "-DMODEL=$model" "-DLORA=$lora" `
+-  "-DPROFILES=tier_off;tier_v6;tier;tier_pack" `
++  "-DPROFILES=tier;tier_disk" "-DKV_DISK_PATH=$env:LLAMA_KV_DISK_PATH" `
+   -DCTX=510000 -DLAYERS=99 -DTHREADS=4 -DBATCH=128 -DUBATCH=32 `
+   -DKV_HOT_ROWS=16640 -DRECORDS=2600 -DGENERATE=64 -DQSA_LOG_EVERY=1 `
+   -P omen4/compare.cmake
+@@ -124,11 +143,18 @@
+ | `tier_off` | 关闭热缓存，保留同样的批次。 |
+ | `tier_v6` | 打开热缓存，关闭分段和打包。 |
+ | `tier` | 打开分段，单独看容量回退和吞吐变化。 |
++| `tier_disk` | 按显存和主存余量动态分层。与 `tier` 比较吞吐、回读量和等待时间。 |
+ | `tier_pack` | 同时打开分段和 CUDA 打包，检查 `scatters` 及吞吐变化。 |
+ 
+ 脚本默认生成 260 条记录。`RECORDS` 表示记录条数，实际 token 数看 `rates.csv`。也可传 `"-DPROMPT=D:/docs/sample.txt"` 使用自己的长文本。`GENERATE` 默认 64，至少 3。`BIN_DIR` 可指定其他编译目录。对照脚本强制使用原生池化，按配置名切换分段和打包。热缓存测试在 `KV_HOT_ROWS=0` 时采用 16,640 行。若需对比原始参数、CPU 未命中占比和短上下文，可指定 `"-DPROFILES=current;share0;short"`。默认 `previous;current;share0;short` 中 `previous` 关闭紧凑列表和 LoRA 拆分。
+ 
+ 结果在 `build-omen4-results/compare-*/`。`rates.csv` 记录预填充和解码速度，`cache.csv` 记录样本数、容量回退样本数和最后一次采到的累计计数。空字段表示没有对应样本。重复测试时交换顺序，记录实际专家缓存大小、GPU 温度和频率。详细日志也有开销，最终测速可调到 `-DQSA_LOG_EVERY=32`。
++
++### 可重复的分层检查
++
++完成编译后可运行 `cmake "-DMODEL=$model" -P omen4/test-tier.cmake`。它调用 CPU 版 `qsa_hot` 用例，检查无压力、强制落盘、目录不可写三种情况。要求模型支持 64 行池化和至少三个块，编译输出目录需可写。测试内的高预留值仅用于制造压力。
++
++本地验证使用合成的 Qwen4Exp MoE 小模型和模拟设备。预留 1,048,576 个位置，实际预填充 32,768 个 token 再生成 256 个。Q4_0 原生检索、16,640 热槽、4 MiB 主存上限下，最后一次采样显示 4.000 MiB 驻留、5.062 MiB 冷页，累计文件读取约 1.71 GiB。直接上传和打包上传的全部输出 logits 均与 V7 对照一致。这个刻意压低上限的例子说明反复回读可能很重。实际 GTX 1050 Ti、Windows 文件系统和 35B 吞吐仍需实机测量。
+ 
+ ## 6. 自动检查和 MTP
+ 
+diff --git a/omen4/test-tier.cmake b/omen4/test-tier.cmake
+new file mode 100644
+--- /dev/null
++++ b/omen4/test-tier.cmake
+@@ -0,0 +1,48 @@
++cmake_minimum_required(VERSION 3.21)
++# Run the same restoration, partial group and replay checks with and without eviction.
++get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
++if(NOT DEFINED BIN_DIR)
++    set(BIN_DIR "${root}/build-cuda/bin/Release")
++endif()
++set(exe "${BIN_DIR}/test-llama-context")
++if(WIN32)
++    string(APPEND exe ".exe")
++endif()
++if(NOT EXISTS "${exe}" OR NOT EXISTS "${MODEL}")
++    message(FATAL_ERROR "Build test-llama-context and pass -DMODEL=<Qwen4Exp GGUF> and -DBIN_DIR=<build bin>.")
++endif()
++set(ENV{LLAMA_KV_DISK_ENABLE} 1)
++set(ENV{LLAMA_KV_DISK_CACHE_MIB} 0)
++set(ENV{LLAMA_QSA_HOT_ROWS} 512)
++set(ENV{LLAMA_QSA_BLOCK_SIZE} 64)
++set(ENV{LLAMA_QSA_TOP_BLOCKS} 3)
++set(ENV{LLAMA_QSA_LOG_EVERY} 8)
++unset(ENV{LLAMA_KV_ROWS_DISABLE})
++foreach(trial IN ITEMS ram spill blocked)
++    set(ENV{LLAMA_KV_DISK_PATH} "${BIN_DIR}")
++    set(ENV{LLAMA_KV_DISK_RAM_RESERVE_MIB} 1048576)
++    if(trial STREQUAL ram)
++        set(ENV{LLAMA_KV_DISK_RAM_RESERVE_MIB} 0)
++    elseif(trial STREQUAL blocked)
++        # A regular file cannot contain a temporary file.
++        set(ENV{LLAMA_KV_DISK_PATH} "${exe}")
++    endif()
++    execute_process(COMMAND "${exe}" -m "${MODEL}" -ngl 0 -fa on -ctk q4_0 -ctv q4_0 -c 1024 -t 4 -j 1 --test "^qsa_hot$"
++        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
++    set(log "${out}\n${err}")
++    if(NOT rc STREQUAL "0" OR NOT log MATCHES "QSA tier total:")
++        message(FATAL_ERROR "${trial} failed to exercise QSA paging.\n${log}")
++    endif()
++    if(trial STREQUAL ram)
++        if(log MATCHES "write_bytes=[1-9]|read_bytes=[1-9]|blocked=1")
++            message(FATAL_ERROR "Unexpected disk access under zero reserve.")
++        endif()
++    elseif(trial STREQUAL spill)
++        if(NOT log MATCHES "write_bytes=[1-9]" OR NOT log MATCHES "read_bytes=[1-9]" OR log MATCHES "blocked=1")
++            message(FATAL_ERROR "Missing disk writes or reads. Check free space and BIN_DIR permissions.")
++        endif()
++    elseif(NOT log MATCHES "blocked=1" OR log MATCHES "QSA tier total:[^\n]*evictions=[1-9]")
++        message(FATAL_ERROR "Expected write failure without discarding any data.")
++    endif()
++    message(STATUS "QSA tier ${trial} passed")
++endforeach()
+diff --git a/omen4/settings.cmake b/omen4/settings.cmake
+--- a/omen4/settings.cmake
++++ b/omen4/settings.cmake
+@@ -19,6 +19,17 @@
+ omen_default(KV_HOT_ROWS    0)
+ omen_default(KV_HOT_SPLIT   ON)
+ omen_default(KV_HOT_PACK    OFF)
++# Optional QSA paging. Zero cache cap follows available RAM.
++omen_default(KV_DISK_ENABLE OFF)
++omen_default(KV_DISK_PATH "")
++omen_default(KV_DISK_RAM_RESERVE_MIB 4096)
++omen_default(KV_DISK_VRAM_RESERVE_MIB 512)
++omen_default(KV_DISK_CACHE_MIB 0)
++foreach(key IN ITEMS KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB)
++    if(NOT "${${key}}" MATCHES "^(0|[1-9][0-9]*)$" OR ${key} GREATER 4294967295)
++        message(FATAL_ERROR "${key} must be a nonnegative integer within uint32 range.")
++    endif()
++endforeach()
+ # Log every N microbatches. Zero disables runtime samples.
+ omen_default(QSA_LOG_EVERY  32)
+ omen_default(COMPACT_ROWS   ON)
+diff --git a/omen4/check.cmake b/omen4/check.cmake
+--- a/omen4/check.cmake
++++ b/omen4/check.cmake
+@@ -4,10 +4,11 @@
+ set(server_env "")
+ function(omen_env key value)
+     set(ENV{${key}} "${value}")
+-    set(server_env "${server_env}$env:${key} = '${value}'\n" PARENT_SCOPE)
++    string(REPLACE "'" "''" escaped "${value}")
++    set(server_env "${server_env}$env:${key} = '${escaped}'\n" PARENT_SCOPE)
+ endfunction()
+ 
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS COMPACT_ROWS MOE_LORA_SPLIT KV_HOT_SPLIT KV_HOT_PACK)
++foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS COMPACT_ROWS MOE_LORA_SPLIT KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE)
+     if(NOT "${${key}}" MATCHES "^(ON|OFF|0|1)$")
+         message(FATAL_ERROR "${key} must be ON or OFF.")
+     endif()
+@@ -28,6 +29,7 @@
+     set(KV_HOT_ROWS 0)
+     set(KV_HOT_SPLIT 0)
+     set(KV_HOT_PACK 0)
++    set(KV_DISK_ENABLE 0)
+     set(COMPACT_ROWS 0)
+     set(MOE_LORA_SPLIT 0)
+     set(MOE_CACHE_MIB 0)
+@@ -46,6 +48,14 @@
+ endif()
+ if(NOT QSA_LOG_EVERY MATCHES "^(0|[1-9][0-9]*)$" OR QSA_LOG_EVERY GREATER 4294967295)
+     message(FATAL_ERROR "QSA_LOG_EVERY must be an integer from 0 to 4294967295.")
++endif()
++if(KV_DISK_ENABLE)
++    if(KV_HOT_ROWS STREQUAL "0")
++        set(KV_HOT_ROWS 16640)
++    endif()
++    if(KV_DISK_PATH AND NOT IS_DIRECTORY "${KV_DISK_PATH}")
++        message(FATAL_ERROR "KV_DISK_PATH must be an existing directory.")
++    endif()
+ endif()
+ if(NOT KV_HOT_ROWS MATCHES "^(0|[1-9][0-9]*)$" OR KV_HOT_ROWS GREATER 2147483647)
+     message(FATAL_ERROR "KV_HOT_ROWS must be zero or a positive multiple of 256 within int32 range.")
+@@ -104,6 +114,9 @@
+ omen_env(LLAMA_QSA_HOT_ROWS "${KV_HOT_ROWS}")
+ omen_env(LLAMA_QSA_HOT_SPLIT "${KV_HOT_SPLIT}")
+ omen_env(LLAMA_QSA_HOT_PACK "${KV_HOT_PACK}")
++foreach(key IN ITEMS KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB)
++    omen_env(LLAMA_${key} "${${key}}")
++endforeach()
+ omen_env(LLAMA_QSA_LOG_EVERY "${QSA_LOG_EVERY}")
+ omen_env(LLAMA_QSA_COMPACT_ROWS "${COMPACT_ROWS}")
+ omen_env(LLAMA_MOE_CACHE_LORA_SPLIT "${MOE_LORA_SPLIT}")
+@@ -160,7 +173,7 @@
+ file(MAKE_DIRECTORY "${results}")
+ message(STATUS "Local reports in ${results}")
+ set(config "")
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS DEPTH)
++foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS DEPTH)
+     string(APPEND config "${key}=${${key}}\n")
+ endforeach()
+ file(WRITE "${results}/settings.txt" "${config}")
+@@ -264,6 +277,15 @@
+     endif()
+     if(KV_HOT_ROWS GREATER 0)
+         file(STRINGS "${bench_log}" stats REGEX "QSA hot layer")
++        if(KV_DISK_ENABLE)
++            file(STRINGS "${bench_log}" tier REGEX "QSA tier total:")
++            if(tier)
++                list(GET tier -1 snapshot)
++                message(STATUS "${snapshot}")
++            elseif(QSA_LOG_EVERY)
++                message(WARNING "No QSA tier samples in ${bench_log}")
++            endif()
++        endif()
+         set(active OFF)
+         foreach(line IN LISTS stats)
+             message(STATUS "${line}")
+diff --git a/omen4/compare.cmake b/omen4/compare.cmake
+--- a/omen4/compare.cmake
++++ b/omen4/compare.cmake
+@@ -48,10 +48,10 @@
+ endif()
+ message(STATUS "Local logs and CSV in ${out}")
+ file(WRITE "${out}/rates.csv" "profile,context,prompt_tokens,prefill_tps,decode_runs,decode_tps\n")
+-file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms\n")
++file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms,ram_free_mib,vram_free_mib,budget_mib,resident_mib,cold_mib,file_mib,evictions,read_bytes,write_bytes,read_ms,write_ms,blocked\n")
+ 
+ function(cache_snapshot log profile)
+-    file(STRINGS "${log}" lines REGEX "QSA sample:|QSA hot total: hits=|QSA hot timing:|MoE cache total: hits=")
++    file(STRINGS "${log}" lines REGEX "QSA sample:|QSA hot total: hits=|QSA hot timing:|QSA tier total:|MoE cache total: hits=")
+     set(samples 0)
+     set(over 0)
+     foreach(line IN LISTS lines)
+@@ -64,16 +64,20 @@
+             set(kv "${line}")
+         elseif(line MATCHES "QSA hot timing:")
+             set(timing "${line}")
++        elseif(line MATCHES "QSA tier total:")
++            set(disk "${line}")
+         else()
+             set(moe "${line}")
+         endif()
+     endforeach()
+     set(row "${profile},${samples},${over}")
+-    foreach(source IN ITEMS kv timing moe)
++    foreach(source IN ITEMS kv timing moe disk)
+         if(source STREQUAL "kv")
+             set(keys hits misses copied_bytes)
+         elseif(source STREQUAL "timing")
+             set(keys slot_bytes copies scatters plan_submit_ms wait_ms)
++        elseif(source STREQUAL "disk")
++            set(keys ram_free vram_free budget resident cold file evictions read_bytes write_bytes read_ms write_ms blocked)
+         else()
+             set(keys uploaded_bytes cpu_misses borrowed_bytes host_lookups ids_wait_ms plan_ms submit_ms)
+         endif()
+@@ -96,7 +100,7 @@
+ set(run 0)
+ foreach(profile IN LISTS PROFILES)
+     math(EXPR run "${run} + 1")
+-    if(NOT profile MATCHES "^(previous|current|share0|short|pascal_off|cache_off|tier|tier_off|tier_v6|tier_pack|ub128|split_off|compact_off)$")
++    if(NOT profile MATCHES "^(previous|current|share0|short|pascal_off|cache_off|tier|tier_off|tier_v6|tier_pack|tier_disk|ub128|split_off|compact_off)$")
+         message(FATAL_ERROR "Unknown profile '${profile}'")
+     endif()
+     set(ctx "${CTX}")
+@@ -105,6 +109,7 @@
+     if(MOE_CACHE_MIB GREATER 0)
+         list(APPEND opts --moe-cache-mib "${MOE_CACHE_MIB}")
+     endif()
++    set(ENV{LLAMA_KV_DISK_ENABLE} 0)
+     set(ENV{LLAMA_QSA_HOT_ROWS} 0)
+     set(ENV{LLAMA_QSA_HOT_SPLIT} 0)
+     set(ENV{LLAMA_QSA_HOT_PACK} 0)
+@@ -124,7 +129,13 @@
+         if(NOT profile STREQUAL tier_off)
+             set(ENV{LLAMA_QSA_HOT_ROWS} "${KV_HOT_ROWS}")
+         endif()
+-        if(profile STREQUAL tier OR profile STREQUAL tier_pack)
++        if(profile STREQUAL tier_disk)
++            set(ENV{LLAMA_KV_DISK_ENABLE} 1)
++            foreach(key IN ITEMS KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB)
++                set(ENV{LLAMA_${key}} "${${key}}")
++            endforeach()
++        endif()
++        if(profile STREQUAL tier OR profile STREQUAL tier_pack OR profile STREQUAL tier_disk)
+             set(ENV{LLAMA_QSA_HOT_SPLIT} 1)
+         endif()
+         if(profile STREQUAL tier_pack)
+@@ -148,6 +159,9 @@
+         -no-cnv --ignore-eos --no-display-prompt --simple-io --seed 987 -f "${PROMPT}" -n "${GENERATE}" -lv 4 --log-colors off
+         RESULT_VARIABLE rc OUTPUT_QUIET ERROR_FILE "${log}")
+     file(READ "${log}" text)
++    if(profile STREQUAL tier_disk AND (NOT text MATCHES "QSA tier total:" OR text MATCHES "blocked=1"))
++        message(WARNING "No tier statistics or disk writes blocked. Check ${log}")
++    endif()
+     if(profile STREQUAL tier_pack AND NOT text MATCHES "scatters=[1-9]")
+         message(WARNING "No packed uploads observed. Check log sampling, backend support and prompt depth in ${log}")
+     endif()
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -22,6 +22,7 @@
+     llama-impl.cpp
+     llama-io.cpp
+     llama-kv-cache.cpp
++    llama-kv-tier.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -656,6 +656,9 @@
+ 
+         if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+             const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
++            if (hparams.qsa_disk && !rows && memory && static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn()->get_tier()) {
++                throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
++            }
+             LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+                     llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+                     rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+@@ -790,6 +793,14 @@
+     if (cparams.auto_fkvr) {
+         cparams.fused_kv_rows = cparams.flash_attn;
+         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
++        if (model.hparams.qsa_disk && cparams.flash_attn && !cparams.fused_kv_rows && memory) {
++            auto * hybrid = static_cast<llama_memory_hybrid_idx *>(memory.get());
++            if (hybrid->get_mem_attn()->get_tier()) {
++                hybrid->use_host_rows();
++                cparams.fused_kv_rows = true;
++                LLAMA_LOG_WARN("QSA tier: device row kernel unavailable, using sparse CPU attention\n");
++            }
++        }
+         if (cparams.fused_kv_rows && cparams.kv_unified) {
+             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
+@@ -2161,6 +2172,12 @@
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    if (mctx && model.hparams.qsa_disk && static_cast<llama_memory_hybrid_idx *>(memory.get())->rebalance_hot(sched.get())) {
++        gf_res_prev_active = nullptr;
++        if (moe_cache) {
++            moe_cache->borrow_invalidate();
++        }
++    }
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -2234,6 +2251,11 @@
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
++        return nullptr;
++    }
++
++    if (mctx && model.hparams.qsa_disk && !static_cast<const llama_memory_hybrid_idx_context *>(mctx)->finish_tier()) {
++        ret = GGML_STATUS_FAILED;
+         return nullptr;
+     }
+ 
+@@ -3775,6 +3797,8 @@
+ public:
+     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
+ 
++    tensor_mode mode() const override { return tensor_mode::metadata; }
++
+     void write(const void * /* src */, size_t size) override {
+         size_written += size;
+     }
+@@ -3799,6 +3823,8 @@
+ 
+ class llama_io_write_host : public llama_io_write_i {
+ public:
++    tensor_mode mode() const override { return tensor_mode::direct; }
++
+     llama_io_write_host(
+             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+ 
+@@ -3871,6 +3897,8 @@
+ 
+ class llama_io_read_host : public llama_io_read_i {
+ public:
++    bool direct() const override { return true; }
++
+     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+ 
+     ~llama_io_read_host() {
+@@ -3945,6 +3973,8 @@
+ 
+ class llama_io_write_file : public llama_io_write_i {
+ public:
++    tensor_mode mode() const override { return tensor_mode::direct; }
++
+     llama_io_write_file(llama_file * f) : file(f) {}
+ 
+     void write(const void * src, size_t size) override {
+@@ -3970,6 +4000,8 @@
+ 
+ class llama_io_read_file : public llama_io_read_i {
+ public:
++    bool direct() const override { return true; }
++
+     llama_io_read_file(llama_file * f) : file(f) {}
+ 
+     void read(void * dst, size_t size) override {
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -370,6 +370,10 @@
+     bool     indexer_kpool_by_order = false;
+     bool     indexer_kpool_pin_edges = false;
+     uint32_t qsa_hot_rows = 0;
++    bool qsa_disk = false;
++    uint32_t qsa_ram_reserve_mib = 0;
++    uint32_t qsa_vram_reserve_mib = 0;
++    uint32_t qsa_ram_limit_mib = 0;
+     uint32_t qsa_log_every = 0;
+     bool qsa_hot_split = false;
+     bool qsa_hot_pack = false;
+diff --git a/src/llama-io.h b/src/llama-io.h
+--- a/src/llama-io.h
++++ b/src/llama-io.h
+@@ -15,6 +15,8 @@
+     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
+ 
+     virtual bool layout_only() const { return false; }
++    enum class tensor_mode { deferred, direct, metadata, expose };
++    virtual tensor_mode mode() const { return tensor_mode::deferred; }
+ 
+     // bytes written so far
+     virtual size_t n_bytes() = 0;
+@@ -29,6 +31,7 @@
+ 
+     virtual void read(void * dst, size_t size) = 0;
+     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
++    virtual bool direct() const { return false; }
+ 
+     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
+     virtual void discard() {}
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -161,6 +161,7 @@
+     }
+ 
+     const bool is_mla = hparams.is_mla();
++    ggml_context_ptr tier_ctx;
+ 
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+@@ -224,7 +225,14 @@
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+ 
+-        ggml_context * ctx = ctx_for_buft(buft);
++        const bool paged = qsa_host && hparams.qsa_disk && !is_mla && !no_alloc && !other && !getenv("LLAMA_KV_ROWS_DISABLE");
++        if (paged && (type_k == GGML_TYPE_F32 || type_v == GGML_TYPE_F32)) {
++            throw std::invalid_argument("QSA disk tier requires KV types without a full-cache F32 cast");
++        }
++        if (paged && !tier_ctx) {
++            tier_ctx.reset(ggml_init({ 4*n_layer*ggml_tensor_overhead(), nullptr, true }));
++        }
++        ggml_context * ctx = paged ? tier_ctx.get() : ctx_for_buft(buft);
+         if (!ctx) {
+             throw std::runtime_error("failed to create ggml context for kv cache");
+         }
+@@ -273,6 +281,13 @@
+ 
+             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
+         }
++    }
++
++    if (tier_ctx) {
++        tier = std::make_unique<llama_kv_tier>(tier_ctx.get(), hparams);
++        auto buf = tier->bind(tier_ctx.get());
++        tier_buf = buf.get();
++        ctxs_bufs.bufs.emplace_back(std::move(tier_ctx), std::move(buf));
+     }
+ 
+     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+@@ -429,9 +444,14 @@
+         v_heads[s] = 0;
+     }
+ 
++    if (tier) {
++        tier->clear();
++    }
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+-            ggml_backend_buffer_clear(buf.get(), 0);
++            if (buf.get() != tier_buf) {
++                ggml_backend_buffer_clear(buf.get(), 0);
++            }
+         }
+     }
+ }
+@@ -2588,6 +2608,29 @@
+     io.write(&n_rot_k, sizeof(n_rot_k));
+     io.write(&n_rot_v, sizeof(n_rot_v));
+ 
++    auto write_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
++        if (tier && t->buffer == tier_buf) {
++            using mode = llama_io_write_i::tensor_mode;
++            if (io.mode() == mode::direct) {
++                while (bytes) {
++                    const size_t n = std::min<size_t>(bytes, 1024*1024);
++                    tier->access(t, offset, n, false);
++                    io.write(static_cast<const char *>(t->data) + offset, n);
++                    tier->trim();
++                    offset += n;
++                    bytes -= n;
++                }
++                return;
++            }
++            if (io.mode() == mode::expose) {
++                tier->expose();
++            } else if (io.mode() == mode::deferred) {
++                tier->access(t, offset, bytes, false);
++            }
++        }
++        io.write_tensor(t, offset, bytes);
++    };
++
+     // Iterate and write all the keys first, each row is a cell
+     // Get whole range at a time
+     for (const auto & layer : layers) {
+@@ -2609,7 +2652,7 @@
+         for (const auto & range : cr.data) {
+             const size_t range_size = range.second - range.first;
+             const size_t buf_size = range_size * k_size_row;
+-            io.write_tensor(k, range.first * k_size_row, buf_size);
++            write_rows(k, range.first * k_size_row, buf_size);
+         }
+     }
+ 
+@@ -2636,7 +2679,7 @@
+             for (const auto & range : cr.data) {
+                 const size_t range_size = range.second - range.first;
+                 const size_t buf_size = range_size * v_size_row;
+-                io.write_tensor(v, range.first * v_size_row, buf_size);
++                write_rows(v, range.first * v_size_row, buf_size);
+             }
+         }
+     } else {
+@@ -2912,6 +2955,24 @@
+         return false;
+     }
+ 
++    auto read_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
++        if (tier && t->buffer == tier_buf) {
++            if (io.direct()) {
++                while (bytes) {
++                    const size_t n = std::min<size_t>(bytes, 1024*1024);
++                    tier->access(t, offset, n, true);
++                    io.read(static_cast<char *>(t->data) + offset, n);
++                    tier->trim();
++                    offset += n;
++                    bytes -= n;
++                }
++                return;
++            }
++            tier->access(t, offset, bytes, true);
++        }
++        io.read_tensor(t, offset, bytes);
++    };
++
+     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
+     for (const auto & layer : layers) {
+         const uint32_t il = layer.il;
+@@ -2939,7 +3000,7 @@
+         }
+ 
+         for (const auto & r : runs) {
+-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
++            read_rows(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+         }
+     }
+ 
+@@ -2973,7 +3034,7 @@
+             }
+ 
+             for (const auto & r : runs) {
+-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
++                read_rows(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+             }
+         }
+     } else {
+@@ -3070,6 +3131,9 @@
+ 
+     const auto & cells = v_cells[strm];
+ 
++    if (tier && !tier->begin(sinfo.idxs[0])) {
++        return;
++    }
+     const uint32_t cell_count = sinfo.size();
+ 
+     const bool is_contiguous = sinfo.is_contiguous();
+@@ -3196,6 +3260,11 @@
+         return true;
+     }
+ 
++    if (auto * tier = kv->get_tier()) {
++        if (!tier->begin(sinfos[i_cur].idxs[0])) {
++            return false;
++        }
++    }
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -3,6 +3,7 @@
+ #include "llama-batch.h"
+ #include "llama-graph.h"
+ #include "llama-kv-cells.h"
++#include "llama-kv-tier.h"
+ #include "llama-memory.h"
+ 
+ #include <unordered_map>
+@@ -158,6 +159,7 @@
+     //
+ 
+     uint32_t get_size()     const;
++    llama_kv_tier * get_tier() const { return tier.get(); }
+     uint32_t get_n_seq_max() const;
+     uint32_t get_n_stream() const;
+ 
+@@ -330,6 +332,8 @@
+     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+ 
+     // ggml contexts for the KV cache along with the allocated backend buffers:
++    std::unique_ptr<llama_kv_tier> tier;
++    ggml_backend_buffer_t tier_buf = nullptr;
+     llama_memory_bufs ctxs_bufs;
+ 
+     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
+diff --git a/src/llama-kv-tier.cpp b/src/llama-kv-tier.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-kv-tier.cpp
+@@ -0,0 +1,479 @@
++#include "llama-kv-tier.h"
++#include "llama-ext.h"
++#include "llama-hparams.h"
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cinttypes>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++
++#ifdef _WIN32
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#else
++#    include <fcntl.h>
++#    include <sys/mman.h>
++#    include <unistd.h>
++#endif
++
++namespace {
++constexpr size_t mib = 1024*1024;
++
++// A private scratch file. Each page gets a compact slot on its first eviction.
++class tier_file {
++#ifdef _WIN32
++    HANDLE fd = INVALID_HANDLE_VALUE;
++#else
++    int fd = -1;
++#endif
++
++public:
++    ~tier_file() { close_file(); }
++
++    void close_file() {
++#ifdef _WIN32
++        if (fd != INVALID_HANDLE_VALUE) {
++            CloseHandle(fd);
++            fd = INVALID_HANDLE_VALUE;
++        }
++#else
++        if (fd >= 0) {
++            close(fd);
++            fd = -1;
++        }
++#endif
++    }
++
++    bool open_file() {
++#ifdef _WIN32
++        if (fd != INVALID_HANDLE_VALUE) {
++            return true;
++        }
++        wchar_t path[32768];
++        DWORD len = GetEnvironmentVariableW(L"LLAMA_KV_DISK_PATH", path, 32768);
++        if (!len) {
++            len = GetTempPathW(32768, path);
++        }
++        if (!len || len >= 32768) {
++            return false;
++        }
++        std::wstring prefix = std::wstring(path, len) + L"\\llama-kv-" + std::to_wstring(GetCurrentProcessId()) + L"-";
++        for (unsigned i = 0; i < 256; ++i) {
++            const auto name = prefix + std::to_wstring(i) + L".tmp";
++            fd = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
++                    FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS, nullptr);
++            if (fd != INVALID_HANDLE_VALUE) {
++                return true;
++            }
++            if (GetLastError() != ERROR_FILE_EXISTS) {
++                break;
++            }
++        }
++        return false;
++#else
++        if (fd >= 0) {
++            return true;
++        }
++        const char * dir = std::getenv("LLAMA_KV_DISK_PATH");
++        if (!dir || !*dir) {
++            dir = std::getenv("TMPDIR");
++        }
++        std::string path = std::string(dir && *dir ? dir : "/tmp") + "/llama-kv-XXXXXX";
++        fd = mkstemp(path.data());
++        if (fd < 0 || unlink(path.c_str()) != 0) {
++            close_file();
++            return false;
++        }
++        fcntl(fd, F_SETFD, FD_CLOEXEC);
++        return true;
++#endif
++    }
++
++    bool transfer(bool write, char * data, size_t bytes, uint64_t offset) {
++#ifdef _WIN32
++        LARGE_INTEGER where;
++        where.QuadPart = offset;
++        DWORD n = 0;
++        if (!SetFilePointerEx(fd, where, nullptr, FILE_BEGIN)) {
++            return false;
++        }
++        return (write ? WriteFile(fd, data, (DWORD) bytes, &n, nullptr) :
++                        ReadFile(fd, data, (DWORD) bytes, &n, nullptr)) && n == bytes;
++#else
++        while (bytes) {
++            const ssize_t n = write ? pwrite(fd, data, bytes, offset) : pread(fd, data, bytes, offset);
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) {
++                return false;
++            }
++            bytes -= n;
++            data += n;
++            offset += n;
++        }
++        return true;
++#endif
++    }
++};
++}
++
++struct llama_kv_tier::impl {
++    // The LRU contains resident pages only. Do not allocate in CPU graph callbacks.
++    struct page {
++        page * prev = nullptr;
++        page * next = nullptr;
++        size_t slot = SIZE_MAX;
++        bool dirty = false;
++        bool present = false;
++    };
++
++    const llama_hparams & hp;
++    tier_file file;
++    char * base = nullptr;
++    size_t bytes = 0, unit = 0, slots = 0;
++    size_t resident = 0, cold = 0, budget = 0;
++    size_t ram_free = 0, vram_free = 0;
++    uint64_t steps = 0, reads = 0, writes = 0, evicted = 0;
++    int64_t read_us = 0, write_us = 0;
++    bool failed = false, blocked = false, exposed = false;
++    std::vector<page> pages;
++    page * oldest = nullptr;
++    page * newest = nullptr;
++    std::vector<ggml_tensor *> tensors;
++    struct device {
++        ggml_backend_dev_t dev;
++        size_t row_bytes;
++    };
++    std::vector<device> devices;
++    uint32_t last_row = 0;
++
++    explicit impl(const llama_hparams & hp) : hp(hp) {
++#ifdef _WIN32
++        SYSTEM_INFO info;
++        GetSystemInfo(&info);
++        unit = info.dwPageSize;
++#else
++        unit = (size_t) sysconf(_SC_PAGESIZE);
++#endif
++        if (!unit || unit > mib || (unit & (unit - 1))) {
++            throw std::runtime_error("unsupported OS page size for QSA tier");
++        }
++        unit = std::max<size_t>(unit, 8192);
++    }
++
++    ~impl() {
++        if (base) {
++#ifdef _WIN32
++            VirtualFree(base, 0, MEM_RELEASE);
++#else
++            munmap(base, bytes);
++#endif
++        }
++    }
++
++    bool commit(char * ptr) {
++#ifdef _WIN32
++        return VirtualAlloc(ptr, unit, MEM_COMMIT, PAGE_READWRITE) != nullptr;
++#elif defined(__linux__)
++        (void) ptr;
++        return true;
++#else
++        return mprotect(ptr, unit, PROT_READ | PROT_WRITE) == 0;
++#endif
++    }
++
++    bool release(char * ptr, size_t size) {
++#ifdef _WIN32
++        return VirtualFree(ptr, size, MEM_DECOMMIT) != 0;
++#elif defined(__linux__)
++        return madvise(ptr, size, MADV_DONTNEED) == 0;
++#else
++        // Replace only our own pages. A new anonymous mapping is zero on next use.
++        return mmap(ptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == ptr;
++#endif
++    }
++
++    void unlink_page(page & pg) {
++        (pg.prev ? pg.prev->next : oldest) = pg.next;
++        (pg.next ? pg.next->prev : newest) = pg.prev;
++    }
++
++    bool touch(size_t id, bool write) {
++        page & pg = pages[id];
++        if (!pg.present) {
++            char * ptr = base + id*unit;
++            if (!commit(ptr)) {
++                LLAMA_LOG_ERROR("QSA tier: failed to commit page %zu\n", id);
++                failed = true;
++                return false;
++            }
++            if (pg.slot != SIZE_MAX) {
++                const int64_t start = ggml_time_us();
++                if (!file.transfer(false, ptr, unit, pg.slot*unit)) {
++                    LLAMA_LOG_ERROR("QSA tier: read failed for page %zu, refusing incomplete KV\n", id);
++                    failed = true;
++                    return false;
++                }
++                ++reads;
++                read_us += ggml_time_us() - start;
++                cold -= unit;
++            }
++            pg.present = true;
++            resident += unit;
++        } else if (&pg != newest) {
++            unlink_page(pg);
++        }
++        if (&pg != newest) {
++            pg.prev = newest;
++            pg.next = nullptr;
++            (newest ? newest->next : oldest) = &pg;
++            newest = &pg;
++        }
++        pg.dirty |= write;
++        return true;
++    }
++
++    bool range(const ggml_tensor * t, size_t offset, size_t n, bool write) {
++        const size_t at = static_cast<const char *>(t->data) - base + offset;
++        GGML_ASSERT(at <= bytes && n <= bytes - at);
++        for (size_t i = at/unit; i*unit < at + n; ++i) {
++            if (!touch(i, write)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool evict() {
++        page & pg = *oldest;
++        char * ptr = base + (&pg - pages.data())*unit;
++        if (pg.dirty || pg.slot == SIZE_MAX) {
++            const size_t slot = pg.slot == SIZE_MAX ? slots : pg.slot;
++            const int64_t start = ggml_time_us();
++            if (!file.open_file() || !file.transfer(true, ptr, unit, slot*unit)) {
++                LLAMA_LOG_WARN("QSA tier: cannot write temporary KV, keeping pages in RAM. Check LLAMA_KV_DISK_PATH and free space\n");
++                return false;
++            }
++            write_us += ggml_time_us() - start;
++            ++writes;
++            if (pg.slot == SIZE_MAX) {
++                pg.slot = slots++;
++            }
++            pg.dirty = false;
++        }
++        if (!release(ptr, unit)) {
++            LLAMA_LOG_WARN("QSA tier: cannot release a host page\n");
++            return false;
++        }
++        unlink_page(pg);
++        pg.present = false;
++        resident -= unit;
++        cold += unit;
++        ++evicted;
++        return true;
++    }
++
++    void sample() {
++        ram_free = llama_get_memory_available();
++        const size_t reserve = size_t(hp.qsa_ram_reserve_mib)*mib;
++        const size_t limit = hp.qsa_ram_limit_mib ? std::min(bytes, size_t(hp.qsa_ram_limit_mib)*mib) : bytes;
++        if (!ram_free) {
++            budget = budget ? std::min(budget, limit) : limit;
++        } else if (ram_free < reserve) {
++            budget = resident - std::min(resident, reserve - ram_free);
++        } else if (!cold || ram_free > reserve + 128*mib) {
++            budget = resident + (ram_free - reserve);
++        }
++        // Keep a current write page per tensor, even in severe pressure.
++        budget = std::max(tensors.size()*unit, std::min(budget, limit)/unit*unit);
++    }
++};
++
++llama_kv_tier::llama_kv_tier(ggml_context * ctx, const llama_hparams & hp) : p(new impl(hp)) {
++    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++        if (!t->view_src) {
++            p->tensors.push_back(t);
++            p->bytes += GGML_PAD(ggml_nbytes(t), p->unit);
++        }
++    }
++    p->pages.resize(p->bytes/p->unit);
++#ifdef _WIN32
++    p->base = (char *) VirtualAlloc(nullptr, p->bytes, MEM_RESERVE, PAGE_READWRITE);
++#else
++#ifdef __linux__
++    // Keep one VMA even for millions of scattered pages.
++    constexpr int protection = PROT_READ | PROT_WRITE;
++#else
++    constexpr int protection = PROT_NONE;
++#endif
++    void * addr = mmap(nullptr, p->bytes, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    p->base = addr == MAP_FAILED ? nullptr : static_cast<char *>(addr);
++#endif
++    if (!p->base) {
++        throw std::runtime_error("failed to reserve address space for QSA KV");
++    }
++    LLAMA_LOG_INFO("QSA tier: virtual=%.2f MiB page=%zu RAM_reserve=%u MiB VRAM_reserve=%u MiB RAM_cap=%u MiB (0=auto)\n",
++            p->bytes/double(mib), p->unit, hp.qsa_ram_reserve_mib, hp.qsa_vram_reserve_mib, hp.qsa_ram_limit_mib);
++}
++
++llama_kv_tier::~llama_kv_tier() = default;
++
++ggml_backend_buffer_ptr llama_kv_tier::bind(ggml_context * ctx) {
++    ggml_backend_buffer_ptr buf(ggml_backend_cpu_buffer_from_ptr(p->base, p->bytes));
++    char * ptr = p->base;
++    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++        if (!buf || (t->view_src ? ggml_backend_view_init(t) : ggml_backend_tensor_alloc(buf.get(), t, ptr)) != GGML_STATUS_SUCCESS) {
++            throw std::runtime_error("failed to bind QSA KV tensor");
++        }
++        if (!t->view_src) {
++            ptr += GGML_PAD(ggml_nbytes(t), p->unit);
++        }
++    }
++    return buf;
++}
++
++void llama_kv_tier::clear() {
++    if (p->exposed) {
++        std::memset(p->base, 0, p->bytes);
++        return;
++    }
++    if (p->release(p->base, p->bytes)) {
++        p->file.close_file();
++        p->slots = p->cold = p->resident = p->steps = 0;
++        p->oldest = p->newest = nullptr;
++        p->failed = p->blocked = false;
++        std::fill(p->pages.begin(), p->pages.end(), impl::page{});
++    } else {
++        p->failed = true;
++        LLAMA_LOG_ERROR("QSA tier: failed to reset KV pages\n");
++    }
++}
++
++void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row) {
++    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++        p->devices.push_back({ dev, bytes_per_row });
++    }
++}
++
++uint32_t llama_kv_tier::hot_rows(uint32_t current, uint32_t requested, bool initial) {
++    if (!initial && (p->devices.empty() || p->steps % 16 != 0)) {
++        return current;
++    }
++    p->vram_free = 0;
++    uint32_t capacity = requested;
++    for (auto & device : p->devices) {
++        size_t avail = 0, total = 0;
++        ggml_backend_dev_memory(device.dev, &avail, &total);
++        p->vram_free += avail;
++        if (!total) {
++            capacity = std::min(capacity, initial ? requested : current);
++            continue;
++        }
++        const size_t reserve = size_t(p->hp.qsa_vram_reserve_mib)*mib + (!current && p->hp.qsa_hot_pack ? 4*mib : 0);
++        const size_t reusable = avail + current*device.row_bytes;
++        const size_t rows = reusable > reserve ? (reusable - reserve)/device.row_bytes : 0;
++        // Require extra headroom to grow again after a reduction.
++        if (!initial && rows > current && avail < reserve + 128*mib + (requested - current)*device.row_bytes) {
++            capacity = std::min(capacity, current);
++        }
++        capacity = (uint32_t) std::min<size_t>(capacity, rows/256*256);
++    }
++    if (initial || capacity != current) {
++        LLAMA_LOG_INFO("QSA tier: VRAM free=%.1f MiB hot_rows=%u/%u previous=%u\n",
++                p->vram_free/double(mib), capacity, requested, current);
++    }
++    return capacity;
++}
++
++bool llama_kv_tier::begin(const std::vector<uint32_t> & ids) {
++    if (p->failed) {
++        return false;
++    }
++    if (!ids.empty()) {
++        p->last_row = ids.back();
++    }
++    for (auto * t : p->tensors) {
++        for (auto id : ids) {
++            if (!p->range(t, id*t->nb[1], t->nb[1], true)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++bool llama_kv_tier::load(const ggml_tensor * k, const ggml_tensor * v, uint32_t row) {
++    return !p->failed && p->range(k, row*k->nb[1], k->nb[1], false) && p->range(v, row*v->nb[1], v->nb[1], false);
++}
++
++void llama_kv_tier::access(const ggml_tensor * t, size_t offset, size_t bytes, bool write) {
++    if (p->failed || (bytes && !p->range(t, offset, bytes, write))) {
++        throw std::runtime_error("QSA tier: failed to access KV state");
++    }
++}
++
++bool llama_kv_tier::finish() {
++    if (p->failed) {
++        return false;
++    }
++    if (p->steps++ % 16 == 0) {
++        p->sample();
++    }
++    trim();
++    return !p->failed;
++}
++
++void llama_kv_tier::expose() {
++    // Debug tools can retain raw buffer pointers across clear() and write anywhere.
++    if (!p->exposed) {
++        for (auto * t : p->tensors) {
++            access(t, 0, ggml_nbytes(t), true);
++        }
++        p->exposed = true;
++        LLAMA_LOG_INFO("QSA tier: keeping complete KV in RAM for raw buffer access\n");
++    }
++}
++
++void llama_kv_tier::trim() {
++    if (p->exposed || p->blocked || p->failed) {
++        return;
++    }
++    if (!p->budget) {
++        p->sample();
++    }
++    // Protect the current write frontier from repeated eviction during decode.
++    size_t protected_bytes = 0;
++    if (p->resident > p->budget) {
++        for (auto * t : p->tensors) {
++            const size_t at = static_cast<const char *>(t->data) - p->base + p->last_row*t->nb[1];
++            for (size_t i = at/p->unit; i*p->unit < at + t->nb[1]; ++i) {
++                if (p->pages[i].present) {
++                    p->touch(i, false);
++                    protected_bytes += p->unit;
++                }
++            }
++        }
++    }
++    // Bound synchronous write bursts. Clean pages already have a valid disk copy.
++    const uint64_t before = p->writes;
++    while (!p->blocked && p->resident > std::max(p->budget, protected_bytes) && (p->writes - before)*p->unit < 8*mib) {
++        if (!p->evict()) {
++            p->blocked = true;
++        }
++    }
++}
++
++void llama_kv_tier::log() const {
++    LLAMA_LOG_INFO("QSA tier total: ram_free=%.1f vram_free=%.1f budget=%.3f resident=%.3f cold=%.3f file=%.3f MiB "
++            "evictions=%" PRIu64 " read_bytes=%" PRIu64 " write_bytes=%" PRIu64 " read_ms=%.3f write_ms=%.3f blocked=%d\n",
++            p->ram_free/double(mib), p->vram_free/double(mib), p->budget/double(mib), p->resident/double(mib),
++            p->cold/double(mib), p->slots*p->unit/double(mib), p->evicted, p->reads*p->unit, p->writes*p->unit,
++            p->read_us/1000.0, p->write_us/1000.0, (int) p->blocked);
++}
+diff --git a/src/llama-kv-tier.h b/src/llama-kv-tier.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-kv-tier.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include "ggml-cpp.h"
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++struct llama_hparams;
++
++// The graph keeps stable host tensor addresses. Only QSA K/V pages can leave RAM.
++class llama_kv_tier {
++public:
++    llama_kv_tier(ggml_context * ctx, const llama_hparams & hp);
++    ~llama_kv_tier();
++
++    ggml_backend_buffer_ptr bind(ggml_context * ctx);
++    void clear();
++    void expose();
++    void trim();
++    void log() const;
++
++    void track(ggml_backend_dev_t dev, size_t bytes_per_row);
++    uint32_t hot_rows(uint32_t current, uint32_t requested, bool initial);
++    bool begin(const std::vector<uint32_t> & ids);
++    bool finish();
++    bool load(const ggml_tensor * k, const ggml_tensor * v, uint32_t row);
++    void access(const ggml_tensor * t, size_t offset, size_t bytes, bool write);
++
++private:
++    struct impl;
++    std::unique_ptr<impl> p;
++};
+diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
+--- a/src/llama-memory.cpp
++++ b/src/llama-memory.cpp
+@@ -114,6 +114,8 @@
+ 
+ // collects the tensors that a state write visits, without keeping the data
+ struct llama_memory_tensors_writer : public llama_io_write_i {
++    tensor_mode mode() const override { return tensor_mode::expose; }
++
+     std::set<ggml_tensor *> tensors;
+     size_t size = 0;
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -26,6 +26,7 @@
+     char * staging = nullptr;
+     ggml_backend_scatter_kv_rows_t scatter = nullptr;
+     ggml_tensor * scratch = nullptr;
++    llama_kv_tier * tier = nullptr;
+ 
+     std::vector<int32_t> slot;
+     std::vector<int32_t> cell;
+@@ -87,11 +88,33 @@
+         packed_rows += count;
+     }
+ 
++    // CPU attention uses physical cell ids. Only a hot-cache miss needs the host page on GPU.
++    static bool fetch(ggml_tensor * dst, llama_kv_tier * tier, const qsa_hot * cache) {
++        const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
++        for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
++            const int32_t id = ids[i];
++            if (id >= 0 && (!cache || cache->slot[id] < 0) && !tier->load(dst->src[1], dst->src[2], id)) {
++                std::fill_n(static_cast<int32_t *>(dst->data), ggml_nelements(dst), -1);
++                return false;
++            }
++        }
++        return true;
++    }
++
++    static void fetch_host(ggml_tensor * dst, int ith, int, void * data) {
++        if (!ith && fetch(dst, static_cast<llama_kv_tier *>(data), nullptr)) {
++            memcpy(dst->data, dst->src[0]->data, ggml_nbytes(dst));
++        }
++    }
++
+     static void fill(ggml_tensor * dst, int ith, int, void * data) {
+         if (ith != 0) {
+             return;
+         }
+         auto & cache = *static_cast<qsa_hot *>(data);
++        if (cache.tier && !fetch(dst, cache.tier, &cache)) {
++            return;
++        }
+         const int64_t start_us = cache.timing ? ggml_time_us() : 0;
+         const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
+         auto * out = static_cast<int32_t *>(dst->data);
+@@ -283,55 +306,120 @@
+         return;
+     }
+ 
+-    const uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
+-    std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
+-    for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+-        auto * dev = model.dev_layer(il);
+-        if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
+-            continue;
+-        }
+-        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+-        if (!ctx) {
+-            throw std::runtime_error("failed to create QSA hot cache context");
+-        }
+-        auto & layer = hot[il];
+-        layer = std::make_unique<qsa_hot>();
+-        layer->timing = hp.qsa_log_every != 0;
+-        layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
+-        layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
+-        ggml_format_name(layer->k, "cache_hot_k_l%u", il);
+-        ggml_format_name(layer->v, "cache_hot_v_l%u", il);
+-        constexpr size_t pack_limit = 4*1024*1024;
+-        if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
+-            auto * reg = ggml_backend_dev_backend_reg(dev);
+-            if (reg) {
+-                layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+-            }
+-            if (layer->scatter) {
+-                auto *& buf = scratch[dev];
+-                if (!buf) {
+-                    buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
+-                    ggml_set_name(buf, "cache_hot_pack");
++    uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
++    auto * tier = get_mem_attn()->get_tier();
++    if (tier) {
++        std::map<ggml_backend_dev_t, size_t> row_bytes;
++        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
++            if (hp.dsv4_compress_ratios[il]) {
++                row_bytes[model.dev_layer(il)] += ggml_row_size(type_k, hp.n_embd_k_gqa(il)) + ggml_row_size(type_v, hp.n_embd_v_gqa(il));
++            }
++        }
++        for (auto & [dev, bytes] : row_bytes) {
++            tier->track(dev, bytes);
++        }
++        hot_model = &model;
++        capacity = tier->hot_rows(0, capacity, true);
++    }
++    allocate_hot(model, capacity, type_k, type_v);
++}
++
++void llama_memory_hybrid_idx::use_host_rows() {
++    hot_model = nullptr;
++    hot.clear();
++    hot_bufs.bufs.clear();
++    std::vector<char>().swap(hot_staging);
++}
++
++bool llama_memory_hybrid_idx::rebalance_hot(ggml_backend_sched_t sched) {
++    if (!hot_model) {
++        return false;
++    }
++    auto * kv = get_mem_attn();
++    const uint32_t current = hot.empty() ? 0 : (uint32_t) hot.begin()->second->k->ne[2];
++    const uint32_t requested = std::min(kv->get_size(), hot_model->hparams.qsa_hot_rows);
++    const uint32_t target = kv->get_tier()->hot_rows(current, requested, false);
++    if (target == current) {
++        return false;
++    }
++
++    // No graph may still read the old slots. The caller invalidates graph reuse.
++    ggml_backend_sched_synchronize(sched);
++    ggml_backend_sched_reset(sched);
++    log_hot_stats();
++    hot.clear();
++    hot_bufs.bufs.clear();
++    std::vector<char>().swap(hot_staging);
++    allocate_hot(*hot_model, target, kv->type_k(), kv->type_v());
++    return true;
++}
++
++void llama_memory_hybrid_idx::allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v) {
++    if (!capacity) {
++        LLAMA_LOG_WARN("QSA tier: insufficient VRAM for hot rows, using host row attention\n");
++        return;
++    }
++    const auto & hp = model.hparams;
++    const uint32_t kv_size = get_mem_attn()->get_size();
++    const bool no_alloc = hot_bufs.no_alloc;
++    auto * tier = get_mem_attn()->get_tier();
++    try {
++        std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
++        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
++            auto * dev = model.dev_layer(il);
++            if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
++                continue;
++            }
++            ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
++            if (!ctx) {
++                throw std::runtime_error("failed to create QSA hot cache context");
++            }
++            auto & layer = hot[il];
++            layer = std::make_unique<qsa_hot>();
++            layer->tier = tier;
++            layer->timing = hp.qsa_log_every != 0;
++            layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
++            layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
++            ggml_format_name(layer->k, "cache_hot_k_l%u", il);
++            ggml_format_name(layer->v, "cache_hot_v_l%u", il);
++            constexpr size_t pack_limit = 4*1024*1024;
++            if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
++                auto * reg = ggml_backend_dev_backend_reg(dev);
++                if (reg) {
++                    layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+                 }
+-                layer->scratch = buf;
+-            }
+-        }
+-        hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
+-        if (!no_alloc) {
+-            layer->slot.resize(kv_size, -1);
+-            layer->cell.resize(capacity, -1);
+-            layer->pinned.resize(capacity);
+-        }
+-        LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
+-                ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
+-    }
+-    if (hot.empty()) {
+-        LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
+-    } else if (!no_alloc) {
+-        hot_staging.resize(hot_staging_size());
+-        for (auto & entry : hot) {
+-            entry.second->staging = hot_staging.data();
+-        }
++                if (layer->scatter) {
++                    auto *& buf = scratch[dev];
++                    if (!buf) {
++                        buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
++                        ggml_set_name(buf, "cache_hot_pack");
++                    }
++                    layer->scratch = buf;
++                }
++            }
++            hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
++            if (!no_alloc) {
++                layer->slot.resize(kv_size, -1);
++                layer->cell.resize(capacity, -1);
++                layer->pinned.resize(capacity);
++            }
++            LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
++                    ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
++        }
++        if (hot.empty()) {
++            LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
++        } else if (!no_alloc) {
++            hot_staging.resize(hot_staging_size());
++            for (auto & entry : hot) {
++                entry.second->staging = hot_staging.data();
++            }
++        }
++    } catch (const std::exception & e) {
++        if (!tier) {
++            throw;
++        }
++        use_host_rows();
++        LLAMA_LOG_WARN("QSA tier: %s, using host row attention\n", e.what());
+     }
+ }
+ 
+@@ -684,6 +772,9 @@
+ }
+ 
+ void llama_memory_hybrid_idx::log_hot_stats() const {
++    if (auto * tier = get_mem_attn()->get_tier()) {
++        tier->log();
++    }
+     if (hot.empty()) {
+         return;
+     }
+@@ -1057,9 +1148,15 @@
+             fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity, max_queries);
+ }
+ 
++bool llama_memory_hybrid_idx_context::finish_tier() const {
++    auto * tier = mem->get_mem_attn()->get_tier();
++    return !tier || tier->finish();
++}
++
+ uint32_t llama_memory_hybrid_idx_context::qsa_prompt_group() const {
+     const auto & hp = mem->hparams_idx;
+-    if (!hp.qsa_hot_split || mem->hot.empty() || hp.qsa_hot_rows >= mem->get_mem_attn()->get_size()) {
++    const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
++    if (!hp.qsa_hot_split || !capacity || capacity >= mem->get_mem_attn()->get_size()) {
+         return 8;
+     }
+     const int64_t block = hp.indexer_kpool;
+@@ -1069,7 +1166,7 @@
+         const int64_t slots = hp.qsa_compact_rows ?
+                 GGML_PAD(std::min(pools, n*picks)*block + n*(block - 1), 256) :
+                 n*GGML_PAD(picks*block + block - 1, 256);
+-        if (slots <= hp.qsa_hot_rows) {
++        if (slots <= capacity) {
+             return n;
+         }
+     }
+@@ -1093,15 +1190,26 @@
+ 
+ ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
+         ggml_tensor * k_write, ggml_tensor * v_write, ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const {
++    auto host_attention = [&]() {
++        auto * tier = mem->get_mem_attn()->get_tier();
++        if (tier && rows) {
++            ggml_tensor * args[] = { rows, k_write, v_write };
++            rows = ggml_custom_4d(g.ctx0, GGML_TYPE_I32, rows->ne[0], rows->ne[1], 1, 1, args, 3,
++                    llama_memory_hybrid_idx::qsa_hot::fetch_host, 1, tier);
++            ggml_backend_sched_set_tensor_backend(g.sched, rows, g.backend_cpu);
++            g.cb(rows, "qsa_host_rows", il);
++        }
++        return g.backend_cpu;
++    };
+     const auto it = mem->hot.find(il);
+     if (!rows || it == mem->hot.end()) {
+-        return g.backend_cpu;
++        return host_attention();
+     }
+ 
+     auto & cache = *it->second;
+     // Use the reserved context size so the prompt graph does not change as the history grows.
+     if (std::min<int64_t>(ggml_nelements(rows), mem->get_mem_attn()->get_size()) > cache.k->ne[2]) {
+-        return g.backend_cpu;
++        return host_attention();
+     }
+ 
+     cache.backend = nullptr;
+@@ -1113,7 +1221,7 @@
+         }
+     }
+     if (!cache.backend) {
+-        return g.backend_cpu;
++        return host_attention();
+     }
+ 
+     // The writes are dependencies. The attention consumes the new list on the same backend stream as the fills.
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -86,6 +86,8 @@
+     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+     bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
+     void log_hot_stats() const;
++    void use_host_rows();
++    bool rebalance_hot(ggml_backend_sched_t sched);
+ 
+     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+@@ -127,6 +129,8 @@
+     llama_memory_bufs hot_bufs;
+     std::vector<char> hot_staging;
+     size_t hot_staging_size() const;
++    const llama_model * hot_model = nullptr;
++    void allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v);
+ 
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+@@ -213,6 +217,7 @@
+     // nullptr with no indexer
+     const llama_kv_cache_context * get_idx() const;
+ 
++    bool finish_tier() const;
+     void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
+ 
+     static constexpr uint32_t max_qsa_chunks = 32;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -106,7 +106,20 @@
+             throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
+         }
+         hparams.moe_cache_lora_split = split != 0;
+-        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
++        const uint32_t disk = qwen4exp_retrieval_param("LLAMA_KV_DISK_ENABLE");
++        if (disk > 1) {
++            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE must be 0 or 1");
++        }
++        hparams.qsa_disk = disk && hparams.indexer_kpool;
++        if (hparams.qsa_disk) {
++            hparams.qsa_ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
++            hparams.qsa_vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
++            hparams.qsa_ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
++        }
++        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS", hparams.qsa_disk ? 16640 : 0);
++        if (hparams.qsa_disk && !hparams.qsa_hot_rows) {
++            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE requires positive LLAMA_QSA_HOT_ROWS or leave it unset");
++        }
+         if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
+             throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
+         }
+diff --git a/omen4/changes.patch b/omen4/changes.patch
+--- a/omen4/changes.patch
++++ b/omen4/changes.patch
+@@ -1,3 +1,4 @@
++diff --git a/common/log.cpp b/common/log.cpp
+ --- a/common/log.cpp
+ +++ b/common/log.cpp
+ @@ -560,6 +560,11 @@
+@@ -12,6 +13,7 @@
+      if (verbosity <= common_log_verbosity_thold) {
+          common_log_add(common_log_main(), level, "%s", text);
+      }
++diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+ --- a/ggml/include/ggml-backend.h
+ +++ b/ggml/include/ggml-backend.h
+ @@ -210,6 +210,10 @@
+@@ -25,6 +27,7 @@
+  
+      // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
+      typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
++diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+ --- a/ggml/src/ggml-cpu/ggml-cpu.c
+ +++ b/ggml/src/ggml-cpu/ggml-cpu.c
+ @@ -2286,7 +2286,7 @@
+@@ -95,6 +98,7 @@
+          }
+  
+          is_first_call = false;
++diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+ --- a/ggml/src/ggml-cpu/ops.cpp
+ +++ b/ggml/src/ggml-cpu/ops.cpp
+ @@ -12945,9 +12945,87 @@
+@@ -215,6 +219,7 @@
+                  if (k_to_float) {
+                      k_to_float(k_row, k_row_f32, n_embd);
+                  } else {
++diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+ --- a/ggml/src/ggml-cpu/ops.h
+ +++ b/ggml/src/ggml-cpu/ops.h
+ @@ -104,7 +104,8 @@
+@@ -227,6 +232,7 @@
+  void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+  void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+  void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+ --- a/ggml/src/ggml-cuda/fattn-vec.cuh
+ +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+ @@ -603,10 +603,10 @@
+@@ -244,6 +250,7 @@
+          constexpr int cols_per_block = 1;
+          if (logit_softcap == 0.0f) {
+              constexpr bool use_logit_softcap = false;
++diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+ --- a/ggml/src/ggml-cuda/fattn.cu
+ +++ b/ggml/src/ggml-cuda/fattn.cu
+ @@ -8,6 +8,9 @@
+@@ -282,6 +289,7 @@
+  
+          // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+          // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
++diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+ --- a/ggml/src/ggml-cuda/ggml-cuda.cu
+ +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+ @@ -4272,8 +4272,43 @@
+@@ -328,6 +336,18 @@
+      if (strcmp(name, "ggml_backend_comm_init") == 0) {
+          return (void *)ggml_backend_cuda_comm_init;
+      }
++diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
++--- a/src/CMakeLists.txt
+++++ b/src/CMakeLists.txt
++@@ -22,6 +22,7 @@
++     llama-impl.cpp
++     llama-io.cpp
++     llama-kv-cache.cpp
+++    llama-kv-tier.cpp
++     llama-kv-cache-iswa.cpp
++     llama-kv-cache-dsa.cpp
++     llama-kv-cache-dsa-iswa.cpp
++diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+ --- a/src/llama-context.cpp
+ +++ b/src/llama-context.cpp
+ @@ -7,6 +7,7 @@
+@@ -338,12 +358,15 @@
+  #include "llama-mmap.h"
+  #include "llama-model.h"
+  #include "llama-moe-cache.h"
+-@@ -653,6 +654,19 @@
++@@ -653,6 +654,22 @@
+  
+          sched_reserve();
+  
+ +        if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN4EXP) {
+ +            const bool rows = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+++            if (hparams.qsa_disk && !rows && memory && static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_attn()->get_tier()) {
+++                throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
+++            }
+ +            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f lora_split=%d hot_split=%d pack_requested=%d\n",
+ +                    llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
+ +                    rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
+@@ -358,7 +381,22 @@
+          if (!cparams.flash_attn) {
+              if (ggml_is_quantized(params.type_v)) {
+                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
+-@@ -1234,6 +1248,14 @@
++@@ -776,6 +793,14 @@
++     if (cparams.auto_fkvr) {
++         cparams.fused_kv_rows = cparams.flash_attn;
++         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+++        if (model.hparams.qsa_disk && cparams.flash_attn && !cparams.fused_kv_rows && memory) {
+++            auto * hybrid = static_cast<llama_memory_hybrid_idx *>(memory.get());
+++            if (hybrid->get_mem_attn()->get_tier()) {
+++                hybrid->use_host_rows();
+++                cparams.fused_kv_rows = true;
+++                LLAMA_LOG_WARN("QSA tier: device row kernel unavailable, using sparse CPU attention\n");
+++            }
+++        }
++         if (cparams.fused_kv_rows && cparams.kv_unified) {
++             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
++                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
++@@ -1234,6 +1259,14 @@
+  
+      n_queued_tokens = 0;
+      t_compute_start_us = 0;
+@@ -373,7 +411,7 @@
+  }
+  
+  const llama_model & llama_context::get_model() const {
+-@@ -2081,6 +2103,19 @@
++@@ -2081,6 +2114,19 @@
+          }
+      }
+  
+@@ -393,10 +431,28 @@
+      sched_need_reserve = true;
+  }
+  
+-@@ -2200,6 +2235,18 @@
++@@ -2126,6 +2172,12 @@
++ }
++ 
++ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+++    if (mctx && model.hparams.qsa_disk && static_cast<llama_memory_hybrid_idx *>(memory.get())->rebalance_hot(sched.get())) {
+++        gf_res_prev_active = nullptr;
+++        if (moe_cache) {
+++            moe_cache->borrow_invalidate();
+++        }
+++    }
++     if (mctx && !mctx->apply()) {
++         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
++         ret = GGML_STATUS_FAILED;
++@@ -2200,6 +2252,23 @@
+          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+          ret = status;
+          return nullptr;
+++    }
+++
+++    if (mctx && model.hparams.qsa_disk && !static_cast<const llama_memory_hybrid_idx_context *>(mctx)->finish_tier()) {
+++        ret = GGML_STATUS_FAILED;
+++        return nullptr;
+ +    }
+ +
+ +    const uint32_t every = model.hparams.qsa_log_every;
+@@ -412,7 +468,7 @@
+      }
+  
+      ret = GGML_STATUS_SUCCESS;
+-@@ -3285,6 +3332,16 @@
++@@ -3285,6 +3354,16 @@
+      // models with few tensors per layer (e.g. fused QKV)
+      if (cparams.kv_quantized) {
+          res += 16u*model.hparams.n_layer_all;
+@@ -429,6 +485,52 @@
+      }
+  
+      // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
++@@ -3718,6 +3797,8 @@
++ public:
++     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
++ 
+++    tensor_mode mode() const override { return tensor_mode::metadata; }
+++
++     void write(const void * /* src */, size_t size) override {
++         size_written += size;
++     }
++@@ -3742,6 +3823,8 @@
++ 
++ class llama_io_write_host : public llama_io_write_i {
++ public:
+++    tensor_mode mode() const override { return tensor_mode::direct; }
+++
++     llama_io_write_host(
++             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
++ 
++@@ -3814,6 +3897,8 @@
++ 
++ class llama_io_read_host : public llama_io_read_i {
++ public:
+++    bool direct() const override { return true; }
+++
++     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
++ 
++     ~llama_io_read_host() {
++@@ -3888,6 +3973,8 @@
++ 
++ class llama_io_write_file : public llama_io_write_i {
++ public:
+++    tensor_mode mode() const override { return tensor_mode::direct; }
+++
++     llama_io_write_file(llama_file * f) : file(f) {}
++ 
++     void write(const void * src, size_t size) override {
++@@ -3913,6 +4000,8 @@
++ 
++ class llama_io_read_file : public llama_io_read_i {
++ public:
+++    bool direct() const override { return true; }
+++
++     llama_io_read_file(llama_file * f) : file(f) {}
++ 
++     void read(void * dst, size_t size) override {
++diff --git a/src/llama-context.h b/src/llama-context.h
+ --- a/src/llama-context.h
+ +++ b/src/llama-context.h
+ @@ -370,6 +370,10 @@
+@@ -442,6 +544,7 @@
+  
+      // decode output (2-dimensional array: [n_outputs][n_vocab])
+      buffer_view<float> logits = {nullptr, 0};
++diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+ --- a/src/llama-graph.cpp
+ +++ b/src/llama-graph.cpp
+ @@ -3294,7 +3294,8 @@
+@@ -475,6 +578,7 @@
+  
+          if (v_mla) {
+  #if 0
++diff --git a/src/llama-graph.h b/src/llama-graph.h
+ --- a/src/llama-graph.h
+ +++ b/src/llama-graph.h
+ @@ -1391,7 +1391,8 @@
+@@ -487,14 +591,19 @@
+  
+      llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+  
++diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+ --- a/src/llama-hparams.h
+ +++ b/src/llama-hparams.h
+-@@ -368,6 +368,13 @@
++@@ -368,6 +368,17 @@
+      uint32_t indexer_kpool_row = 3;
+      // pools are consecutive cells in sequence order, not runs of consecutive positions
+      bool     indexer_kpool_by_order = false;
+ +    bool     indexer_kpool_pin_edges = false;
+ +    uint32_t qsa_hot_rows = 0;
+++    bool qsa_disk = false;
+++    uint32_t qsa_ram_reserve_mib = 0;
+++    uint32_t qsa_vram_reserve_mib = 0;
+++    uint32_t qsa_ram_limit_mib = 0;
+ +    uint32_t qsa_log_every = 0;
+ +    bool qsa_hot_split = false;
+ +    bool qsa_hot_pack = false;
+@@ -503,9 +612,38 @@
+      // MSA
+      uint32_t indexer_block_size  = 0;
+      uint32_t indexer_local_blocks = 0;
++diff --git a/src/llama-io.h b/src/llama-io.h
++--- a/src/llama-io.h
+++++ b/src/llama-io.h
++@@ -15,6 +15,8 @@
++     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
++ 
++     virtual bool layout_only() const { return false; }
+++    enum class tensor_mode { deferred, direct, metadata, expose };
+++    virtual tensor_mode mode() const { return tensor_mode::deferred; }
++ 
++     // bytes written so far
++     virtual size_t n_bytes() = 0;
++@@ -29,6 +31,7 @@
++ 
++     virtual void read(void * dst, size_t size) = 0;
++     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
+++    virtual bool direct() const { return false; }
++ 
++     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
++     virtual void discard() {}
++diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+ --- a/src/llama-kv-cache.cpp
+ +++ b/src/llama-kv-cache.cpp
+-@@ -213,7 +213,9 @@
++@@ -161,6 +161,7 @@
++     }
++ 
++     const bool is_mla = hparams.is_mla();
+++    ggml_context_ptr tier_ctx;
++ 
++     for (uint32_t il = 0; il < n_layer; il++) {
++         if (!hparams.has_kv(il)) {
++@@ -213,7 +214,9 @@
+  
+          ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+  
+@@ -516,6 +654,716 @@
+              auto * dev = model.dev_layer(il);
+              buft = ggml_backend_dev_buffer_type(dev);
+  
++@@ -222,7 +225,14 @@
++ 
++         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
++ 
++-        ggml_context * ctx = ctx_for_buft(buft);
+++        const bool paged = qsa_host && hparams.qsa_disk && !is_mla && !no_alloc && !other && !getenv("LLAMA_KV_ROWS_DISABLE");
+++        if (paged && (type_k == GGML_TYPE_F32 || type_v == GGML_TYPE_F32)) {
+++            throw std::invalid_argument("QSA disk tier requires KV types without a full-cache F32 cast");
+++        }
+++        if (paged && !tier_ctx) {
+++            tier_ctx.reset(ggml_init({ 4*n_layer*ggml_tensor_overhead(), nullptr, true }));
+++        }
+++        ggml_context * ctx = paged ? tier_ctx.get() : ctx_for_buft(buft);
++         if (!ctx) {
++             throw std::runtime_error("failed to create ggml context for kv cache");
++         }
++@@ -271,6 +281,13 @@
++ 
++             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
++         }
+++    }
+++
+++    if (tier_ctx) {
+++        tier = std::make_unique<llama_kv_tier>(tier_ctx.get(), hparams);
+++        auto buf = tier->bind(tier_ctx.get());
+++        tier_buf = buf.get();
+++        ctxs_bufs.bufs.emplace_back(std::move(tier_ctx), std::move(buf));
++     }
++ 
++     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
++@@ -427,9 +444,14 @@
++         v_heads[s] = 0;
++     }
++ 
+++    if (tier) {
+++        tier->clear();
+++    }
++     if (data) {
++         for (auto & [_, buf] : ctxs_bufs) {
++-            ggml_backend_buffer_clear(buf.get(), 0);
+++            if (buf.get() != tier_buf) {
+++                ggml_backend_buffer_clear(buf.get(), 0);
+++            }
++         }
++     }
++ }
++@@ -2586,6 +2608,29 @@
++     io.write(&n_rot_k, sizeof(n_rot_k));
++     io.write(&n_rot_v, sizeof(n_rot_v));
++ 
+++    auto write_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
+++        if (tier && t->buffer == tier_buf) {
+++            using mode = llama_io_write_i::tensor_mode;
+++            if (io.mode() == mode::direct) {
+++                while (bytes) {
+++                    const size_t n = std::min<size_t>(bytes, 1024*1024);
+++                    tier->access(t, offset, n, false);
+++                    io.write(static_cast<const char *>(t->data) + offset, n);
+++                    tier->trim();
+++                    offset += n;
+++                    bytes -= n;
+++                }
+++                return;
+++            }
+++            if (io.mode() == mode::expose) {
+++                tier->expose();
+++            } else if (io.mode() == mode::deferred) {
+++                tier->access(t, offset, bytes, false);
+++            }
+++        }
+++        io.write_tensor(t, offset, bytes);
+++    };
+++
++     // Iterate and write all the keys first, each row is a cell
++     // Get whole range at a time
++     for (const auto & layer : layers) {
++@@ -2607,7 +2652,7 @@
++         for (const auto & range : cr.data) {
++             const size_t range_size = range.second - range.first;
++             const size_t buf_size = range_size * k_size_row;
++-            io.write_tensor(k, range.first * k_size_row, buf_size);
+++            write_rows(k, range.first * k_size_row, buf_size);
++         }
++     }
++ 
++@@ -2634,7 +2679,7 @@
++             for (const auto & range : cr.data) {
++                 const size_t range_size = range.second - range.first;
++                 const size_t buf_size = range_size * v_size_row;
++-                io.write_tensor(v, range.first * v_size_row, buf_size);
+++                write_rows(v, range.first * v_size_row, buf_size);
++             }
++         }
++     } else {
++@@ -2910,6 +2955,24 @@
++         return false;
++     }
++ 
+++    auto read_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
+++        if (tier && t->buffer == tier_buf) {
+++            if (io.direct()) {
+++                while (bytes) {
+++                    const size_t n = std::min<size_t>(bytes, 1024*1024);
+++                    tier->access(t, offset, n, true);
+++                    io.read(static_cast<char *>(t->data) + offset, n);
+++                    tier->trim();
+++                    offset += n;
+++                    bytes -= n;
+++                }
+++                return;
+++            }
+++            tier->access(t, offset, bytes, true);
+++        }
+++        io.read_tensor(t, offset, bytes);
+++    };
+++
++     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
++     for (const auto & layer : layers) {
++         const uint32_t il = layer.il;
++@@ -2937,7 +3000,7 @@
++         }
++ 
++         for (const auto & r : runs) {
++-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+++            read_rows(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
++         }
++     }
++ 
++@@ -2971,7 +3034,7 @@
++             }
++ 
++             for (const auto & r : runs) {
++-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+++                read_rows(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
++             }
++         }
++     } else {
++@@ -3068,6 +3131,9 @@
++ 
++     const auto & cells = v_cells[strm];
++ 
+++    if (tier && !tier->begin(sinfo.idxs[0])) {
+++        return;
+++    }
++     const uint32_t cell_count = sinfo.size();
++ 
++     const bool is_contiguous = sinfo.is_contiguous();
++@@ -3194,6 +3260,11 @@
++         return true;
++     }
++ 
+++    if (auto * tier = kv->get_tier()) {
+++        if (!tier->begin(sinfos[i_cur].idxs[0])) {
+++            return false;
+++        }
+++    }
++     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
++     n_kv      = kv->get_n_kv(sinfos[i_cur]);
++     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
++--- a/src/llama-kv-cache.h
+++++ b/src/llama-kv-cache.h
++@@ -3,6 +3,7 @@
++ #include "llama-batch.h"
++ #include "llama-graph.h"
++ #include "llama-kv-cells.h"
+++#include "llama-kv-tier.h"
++ #include "llama-memory.h"
++ 
++ #include <unordered_map>
++@@ -158,6 +159,7 @@
++     //
++ 
++     uint32_t get_size()     const;
+++    llama_kv_tier * get_tier() const { return tier.get(); }
++     uint32_t get_n_seq_max() const;
++     uint32_t get_n_stream() const;
++ 
++@@ -330,6 +332,8 @@
++     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
++ 
++     // ggml contexts for the KV cache along with the allocated backend buffers:
+++    std::unique_ptr<llama_kv_tier> tier;
+++    ggml_backend_buffer_t tier_buf = nullptr;
++     llama_memory_bufs ctxs_bufs;
++ 
++     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
++diff --git a/src/llama-kv-tier.cpp b/src/llama-kv-tier.cpp
++new file mode 100644
++--- /dev/null
+++++ b/src/llama-kv-tier.cpp
++@@ -0,0 +1,479 @@
+++#include "llama-kv-tier.h"
+++#include "llama-ext.h"
+++#include "llama-hparams.h"
+++#include "llama-impl.h"
+++
+++#include <algorithm>
+++#include <cerrno>
+++#include <cinttypes>
+++#include <cstdlib>
+++#include <cstring>
+++#include <stdexcept>
+++#include <string>
+++
+++#ifdef _WIN32
+++#    ifndef NOMINMAX
+++#        define NOMINMAX
+++#    endif
+++#    include <windows.h>
+++#else
+++#    include <fcntl.h>
+++#    include <sys/mman.h>
+++#    include <unistd.h>
+++#endif
+++
+++namespace {
+++constexpr size_t mib = 1024*1024;
+++
+++// A private scratch file. Each page gets a compact slot on its first eviction.
+++class tier_file {
+++#ifdef _WIN32
+++    HANDLE fd = INVALID_HANDLE_VALUE;
+++#else
+++    int fd = -1;
+++#endif
+++
+++public:
+++    ~tier_file() { close_file(); }
+++
+++    void close_file() {
+++#ifdef _WIN32
+++        if (fd != INVALID_HANDLE_VALUE) {
+++            CloseHandle(fd);
+++            fd = INVALID_HANDLE_VALUE;
+++        }
+++#else
+++        if (fd >= 0) {
+++            close(fd);
+++            fd = -1;
+++        }
+++#endif
+++    }
+++
+++    bool open_file() {
+++#ifdef _WIN32
+++        if (fd != INVALID_HANDLE_VALUE) {
+++            return true;
+++        }
+++        wchar_t path[32768];
+++        DWORD len = GetEnvironmentVariableW(L"LLAMA_KV_DISK_PATH", path, 32768);
+++        if (!len) {
+++            len = GetTempPathW(32768, path);
+++        }
+++        if (!len || len >= 32768) {
+++            return false;
+++        }
+++        std::wstring prefix = std::wstring(path, len) + L"\\llama-kv-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+++        for (unsigned i = 0; i < 256; ++i) {
+++            const auto name = prefix + std::to_wstring(i) + L".tmp";
+++            fd = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+++                    FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS, nullptr);
+++            if (fd != INVALID_HANDLE_VALUE) {
+++                return true;
+++            }
+++            if (GetLastError() != ERROR_FILE_EXISTS) {
+++                break;
+++            }
+++        }
+++        return false;
+++#else
+++        if (fd >= 0) {
+++            return true;
+++        }
+++        const char * dir = std::getenv("LLAMA_KV_DISK_PATH");
+++        if (!dir || !*dir) {
+++            dir = std::getenv("TMPDIR");
+++        }
+++        std::string path = std::string(dir && *dir ? dir : "/tmp") + "/llama-kv-XXXXXX";
+++        fd = mkstemp(path.data());
+++        if (fd < 0 || unlink(path.c_str()) != 0) {
+++            close_file();
+++            return false;
+++        }
+++        fcntl(fd, F_SETFD, FD_CLOEXEC);
+++        return true;
+++#endif
+++    }
+++
+++    bool transfer(bool write, char * data, size_t bytes, uint64_t offset) {
+++#ifdef _WIN32
+++        LARGE_INTEGER where;
+++        where.QuadPart = offset;
+++        DWORD n = 0;
+++        if (!SetFilePointerEx(fd, where, nullptr, FILE_BEGIN)) {
+++            return false;
+++        }
+++        return (write ? WriteFile(fd, data, (DWORD) bytes, &n, nullptr) :
+++                        ReadFile(fd, data, (DWORD) bytes, &n, nullptr)) && n == bytes;
+++#else
+++        while (bytes) {
+++            const ssize_t n = write ? pwrite(fd, data, bytes, offset) : pread(fd, data, bytes, offset);
+++            if (n < 0 && errno == EINTR) {
+++                continue;
+++            }
+++            if (n <= 0) {
+++                return false;
+++            }
+++            bytes -= n;
+++            data += n;
+++            offset += n;
+++        }
+++        return true;
+++#endif
+++    }
+++};
+++}
+++
+++struct llama_kv_tier::impl {
+++    // The LRU contains resident pages only. Do not allocate in CPU graph callbacks.
+++    struct page {
+++        page * prev = nullptr;
+++        page * next = nullptr;
+++        size_t slot = SIZE_MAX;
+++        bool dirty = false;
+++        bool present = false;
+++    };
+++
+++    const llama_hparams & hp;
+++    tier_file file;
+++    char * base = nullptr;
+++    size_t bytes = 0, unit = 0, slots = 0;
+++    size_t resident = 0, cold = 0, budget = 0;
+++    size_t ram_free = 0, vram_free = 0;
+++    uint64_t steps = 0, reads = 0, writes = 0, evicted = 0;
+++    int64_t read_us = 0, write_us = 0;
+++    bool failed = false, blocked = false, exposed = false;
+++    std::vector<page> pages;
+++    page * oldest = nullptr;
+++    page * newest = nullptr;
+++    std::vector<ggml_tensor *> tensors;
+++    struct device {
+++        ggml_backend_dev_t dev;
+++        size_t row_bytes;
+++    };
+++    std::vector<device> devices;
+++    uint32_t last_row = 0;
+++
+++    explicit impl(const llama_hparams & hp) : hp(hp) {
+++#ifdef _WIN32
+++        SYSTEM_INFO info;
+++        GetSystemInfo(&info);
+++        unit = info.dwPageSize;
+++#else
+++        unit = (size_t) sysconf(_SC_PAGESIZE);
+++#endif
+++        if (!unit || unit > mib || (unit & (unit - 1))) {
+++            throw std::runtime_error("unsupported OS page size for QSA tier");
+++        }
+++        unit = std::max<size_t>(unit, 8192);
+++    }
+++
+++    ~impl() {
+++        if (base) {
+++#ifdef _WIN32
+++            VirtualFree(base, 0, MEM_RELEASE);
+++#else
+++            munmap(base, bytes);
+++#endif
+++        }
+++    }
+++
+++    bool commit(char * ptr) {
+++#ifdef _WIN32
+++        return VirtualAlloc(ptr, unit, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+++#elif defined(__linux__)
+++        (void) ptr;
+++        return true;
+++#else
+++        return mprotect(ptr, unit, PROT_READ | PROT_WRITE) == 0;
+++#endif
+++    }
+++
+++    bool release(char * ptr, size_t size) {
+++#ifdef _WIN32
+++        return VirtualFree(ptr, size, MEM_DECOMMIT) != 0;
+++#elif defined(__linux__)
+++        return madvise(ptr, size, MADV_DONTNEED) == 0;
+++#else
+++        // Replace only our own pages. A new anonymous mapping is zero on next use.
+++        return mmap(ptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == ptr;
+++#endif
+++    }
+++
+++    void unlink_page(page & pg) {
+++        (pg.prev ? pg.prev->next : oldest) = pg.next;
+++        (pg.next ? pg.next->prev : newest) = pg.prev;
+++    }
+++
+++    bool touch(size_t id, bool write) {
+++        page & pg = pages[id];
+++        if (!pg.present) {
+++            char * ptr = base + id*unit;
+++            if (!commit(ptr)) {
+++                LLAMA_LOG_ERROR("QSA tier: failed to commit page %zu\n", id);
+++                failed = true;
+++                return false;
+++            }
+++            if (pg.slot != SIZE_MAX) {
+++                const int64_t start = ggml_time_us();
+++                if (!file.transfer(false, ptr, unit, pg.slot*unit)) {
+++                    LLAMA_LOG_ERROR("QSA tier: read failed for page %zu, refusing incomplete KV\n", id);
+++                    failed = true;
+++                    return false;
+++                }
+++                ++reads;
+++                read_us += ggml_time_us() - start;
+++                cold -= unit;
+++            }
+++            pg.present = true;
+++            resident += unit;
+++        } else if (&pg != newest) {
+++            unlink_page(pg);
+++        }
+++        if (&pg != newest) {
+++            pg.prev = newest;
+++            pg.next = nullptr;
+++            (newest ? newest->next : oldest) = &pg;
+++            newest = &pg;
+++        }
+++        pg.dirty |= write;
+++        return true;
+++    }
+++
+++    bool range(const ggml_tensor * t, size_t offset, size_t n, bool write) {
+++        const size_t at = static_cast<const char *>(t->data) - base + offset;
+++        GGML_ASSERT(at <= bytes && n <= bytes - at);
+++        for (size_t i = at/unit; i*unit < at + n; ++i) {
+++            if (!touch(i, write)) {
+++                return false;
+++            }
+++        }
+++        return true;
+++    }
+++
+++    bool evict() {
+++        page & pg = *oldest;
+++        char * ptr = base + (&pg - pages.data())*unit;
+++        if (pg.dirty || pg.slot == SIZE_MAX) {
+++            const size_t slot = pg.slot == SIZE_MAX ? slots : pg.slot;
+++            const int64_t start = ggml_time_us();
+++            if (!file.open_file() || !file.transfer(true, ptr, unit, slot*unit)) {
+++                LLAMA_LOG_WARN("QSA tier: cannot write temporary KV, keeping pages in RAM. Check LLAMA_KV_DISK_PATH and free space\n");
+++                return false;
+++            }
+++            write_us += ggml_time_us() - start;
+++            ++writes;
+++            if (pg.slot == SIZE_MAX) {
+++                pg.slot = slots++;
+++            }
+++            pg.dirty = false;
+++        }
+++        if (!release(ptr, unit)) {
+++            LLAMA_LOG_WARN("QSA tier: cannot release a host page\n");
+++            return false;
+++        }
+++        unlink_page(pg);
+++        pg.present = false;
+++        resident -= unit;
+++        cold += unit;
+++        ++evicted;
+++        return true;
+++    }
+++
+++    void sample() {
+++        ram_free = llama_get_memory_available();
+++        const size_t reserve = size_t(hp.qsa_ram_reserve_mib)*mib;
+++        const size_t limit = hp.qsa_ram_limit_mib ? std::min(bytes, size_t(hp.qsa_ram_limit_mib)*mib) : bytes;
+++        if (!ram_free) {
+++            budget = budget ? std::min(budget, limit) : limit;
+++        } else if (ram_free < reserve) {
+++            budget = resident - std::min(resident, reserve - ram_free);
+++        } else if (!cold || ram_free > reserve + 128*mib) {
+++            budget = resident + (ram_free - reserve);
+++        }
+++        // Keep a current write page per tensor, even in severe pressure.
+++        budget = std::max(tensors.size()*unit, std::min(budget, limit)/unit*unit);
+++    }
+++};
+++
+++llama_kv_tier::llama_kv_tier(ggml_context * ctx, const llama_hparams & hp) : p(new impl(hp)) {
+++    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+++        if (!t->view_src) {
+++            p->tensors.push_back(t);
+++            p->bytes += GGML_PAD(ggml_nbytes(t), p->unit);
+++        }
+++    }
+++    p->pages.resize(p->bytes/p->unit);
+++#ifdef _WIN32
+++    p->base = (char *) VirtualAlloc(nullptr, p->bytes, MEM_RESERVE, PAGE_READWRITE);
+++#else
+++#ifdef __linux__
+++    // Keep one VMA even for millions of scattered pages.
+++    constexpr int protection = PROT_READ | PROT_WRITE;
+++#else
+++    constexpr int protection = PROT_NONE;
+++#endif
+++    void * addr = mmap(nullptr, p->bytes, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+++    p->base = addr == MAP_FAILED ? nullptr : static_cast<char *>(addr);
+++#endif
+++    if (!p->base) {
+++        throw std::runtime_error("failed to reserve address space for QSA KV");
+++    }
+++    LLAMA_LOG_INFO("QSA tier: virtual=%.2f MiB page=%zu RAM_reserve=%u MiB VRAM_reserve=%u MiB RAM_cap=%u MiB (0=auto)\n",
+++            p->bytes/double(mib), p->unit, hp.qsa_ram_reserve_mib, hp.qsa_vram_reserve_mib, hp.qsa_ram_limit_mib);
+++}
+++
+++llama_kv_tier::~llama_kv_tier() = default;
+++
+++ggml_backend_buffer_ptr llama_kv_tier::bind(ggml_context * ctx) {
+++    ggml_backend_buffer_ptr buf(ggml_backend_cpu_buffer_from_ptr(p->base, p->bytes));
+++    char * ptr = p->base;
+++    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+++        if (!buf || (t->view_src ? ggml_backend_view_init(t) : ggml_backend_tensor_alloc(buf.get(), t, ptr)) != GGML_STATUS_SUCCESS) {
+++            throw std::runtime_error("failed to bind QSA KV tensor");
+++        }
+++        if (!t->view_src) {
+++            ptr += GGML_PAD(ggml_nbytes(t), p->unit);
+++        }
+++    }
+++    return buf;
+++}
+++
+++void llama_kv_tier::clear() {
+++    if (p->exposed) {
+++        std::memset(p->base, 0, p->bytes);
+++        return;
+++    }
+++    if (p->release(p->base, p->bytes)) {
+++        p->file.close_file();
+++        p->slots = p->cold = p->resident = p->steps = 0;
+++        p->oldest = p->newest = nullptr;
+++        p->failed = p->blocked = false;
+++        std::fill(p->pages.begin(), p->pages.end(), impl::page{});
+++    } else {
+++        p->failed = true;
+++        LLAMA_LOG_ERROR("QSA tier: failed to reset KV pages\n");
+++    }
+++}
+++
+++void llama_kv_tier::track(ggml_backend_dev_t dev, size_t bytes_per_row) {
+++    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+++        p->devices.push_back({ dev, bytes_per_row });
+++    }
+++}
+++
+++uint32_t llama_kv_tier::hot_rows(uint32_t current, uint32_t requested, bool initial) {
+++    if (!initial && (p->devices.empty() || p->steps % 16 != 0)) {
+++        return current;
+++    }
+++    p->vram_free = 0;
+++    uint32_t capacity = requested;
+++    for (auto & device : p->devices) {
+++        size_t avail = 0, total = 0;
+++        ggml_backend_dev_memory(device.dev, &avail, &total);
+++        p->vram_free += avail;
+++        if (!total) {
+++            capacity = std::min(capacity, initial ? requested : current);
+++            continue;
+++        }
+++        const size_t reserve = size_t(p->hp.qsa_vram_reserve_mib)*mib + (!current && p->hp.qsa_hot_pack ? 4*mib : 0);
+++        const size_t reusable = avail + current*device.row_bytes;
+++        const size_t rows = reusable > reserve ? (reusable - reserve)/device.row_bytes : 0;
+++        // Require extra headroom to grow again after a reduction.
+++        if (!initial && rows > current && avail < reserve + 128*mib + (requested - current)*device.row_bytes) {
+++            capacity = std::min(capacity, current);
+++        }
+++        capacity = (uint32_t) std::min<size_t>(capacity, rows/256*256);
+++    }
+++    if (initial || capacity != current) {
+++        LLAMA_LOG_INFO("QSA tier: VRAM free=%.1f MiB hot_rows=%u/%u previous=%u\n",
+++                p->vram_free/double(mib), capacity, requested, current);
+++    }
+++    return capacity;
+++}
+++
+++bool llama_kv_tier::begin(const std::vector<uint32_t> & ids) {
+++    if (p->failed) {
+++        return false;
+++    }
+++    if (!ids.empty()) {
+++        p->last_row = ids.back();
+++    }
+++    for (auto * t : p->tensors) {
+++        for (auto id : ids) {
+++            if (!p->range(t, id*t->nb[1], t->nb[1], true)) {
+++                return false;
+++            }
+++        }
+++    }
+++    return true;
+++}
+++
+++bool llama_kv_tier::load(const ggml_tensor * k, const ggml_tensor * v, uint32_t row) {
+++    return !p->failed && p->range(k, row*k->nb[1], k->nb[1], false) && p->range(v, row*v->nb[1], v->nb[1], false);
+++}
+++
+++void llama_kv_tier::access(const ggml_tensor * t, size_t offset, size_t bytes, bool write) {
+++    if (p->failed || (bytes && !p->range(t, offset, bytes, write))) {
+++        throw std::runtime_error("QSA tier: failed to access KV state");
+++    }
+++}
+++
+++bool llama_kv_tier::finish() {
+++    if (p->failed) {
+++        return false;
+++    }
+++    if (p->steps++ % 16 == 0) {
+++        p->sample();
+++    }
+++    trim();
+++    return !p->failed;
+++}
+++
+++void llama_kv_tier::expose() {
+++    // Debug tools can retain raw buffer pointers across clear() and write anywhere.
+++    if (!p->exposed) {
+++        for (auto * t : p->tensors) {
+++            access(t, 0, ggml_nbytes(t), true);
+++        }
+++        p->exposed = true;
+++        LLAMA_LOG_INFO("QSA tier: keeping complete KV in RAM for raw buffer access\n");
+++    }
+++}
+++
+++void llama_kv_tier::trim() {
+++    if (p->exposed || p->blocked || p->failed) {
+++        return;
+++    }
+++    if (!p->budget) {
+++        p->sample();
+++    }
+++    // Protect the current write frontier from repeated eviction during decode.
+++    size_t protected_bytes = 0;
+++    if (p->resident > p->budget) {
+++        for (auto * t : p->tensors) {
+++            const size_t at = static_cast<const char *>(t->data) - p->base + p->last_row*t->nb[1];
+++            for (size_t i = at/p->unit; i*p->unit < at + t->nb[1]; ++i) {
+++                if (p->pages[i].present) {
+++                    p->touch(i, false);
+++                    protected_bytes += p->unit;
+++                }
+++            }
+++        }
+++    }
+++    // Bound synchronous write bursts. Clean pages already have a valid disk copy.
+++    const uint64_t before = p->writes;
+++    while (!p->blocked && p->resident > std::max(p->budget, protected_bytes) && (p->writes - before)*p->unit < 8*mib) {
+++        if (!p->evict()) {
+++            p->blocked = true;
+++        }
+++    }
+++}
+++
+++void llama_kv_tier::log() const {
+++    LLAMA_LOG_INFO("QSA tier total: ram_free=%.1f vram_free=%.1f budget=%.3f resident=%.3f cold=%.3f file=%.3f MiB "
+++            "evictions=%" PRIu64 " read_bytes=%" PRIu64 " write_bytes=%" PRIu64 " read_ms=%.3f write_ms=%.3f blocked=%d\n",
+++            p->ram_free/double(mib), p->vram_free/double(mib), p->budget/double(mib), p->resident/double(mib),
+++            p->cold/double(mib), p->slots*p->unit/double(mib), p->evicted, p->reads*p->unit, p->writes*p->unit,
+++            p->read_us/1000.0, p->write_us/1000.0, (int) p->blocked);
+++}
++diff --git a/src/llama-kv-tier.h b/src/llama-kv-tier.h
++new file mode 100644
++--- /dev/null
+++++ b/src/llama-kv-tier.h
++@@ -0,0 +1,33 @@
+++#pragma once
+++
+++#include "ggml-cpp.h"
+++
+++#include <cstdint>
+++#include <memory>
+++#include <vector>
+++
+++struct llama_hparams;
+++
+++// The graph keeps stable host tensor addresses. Only QSA K/V pages can leave RAM.
+++class llama_kv_tier {
+++public:
+++    llama_kv_tier(ggml_context * ctx, const llama_hparams & hp);
+++    ~llama_kv_tier();
+++
+++    ggml_backend_buffer_ptr bind(ggml_context * ctx);
+++    void clear();
+++    void expose();
+++    void trim();
+++    void log() const;
+++
+++    void track(ggml_backend_dev_t dev, size_t bytes_per_row);
+++    uint32_t hot_rows(uint32_t current, uint32_t requested, bool initial);
+++    bool begin(const std::vector<uint32_t> & ids);
+++    bool finish();
+++    bool load(const ggml_tensor * k, const ggml_tensor * v, uint32_t row);
+++    void access(const ggml_tensor * t, size_t offset, size_t bytes, bool write);
+++
+++private:
+++    struct impl;
+++    std::unique_ptr<impl> p;
+++};
++diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+ --- a/src/llama-memory-hybrid-idx.cpp
+ +++ b/src/llama-memory-hybrid-idx.cpp
+ @@ -7,7 +7,10 @@
+@@ -529,7 +1377,7 @@
+  #include <iterator>
+  #include <stdexcept>
+  #include <type_traits>
+-@@ -15,6 +18,188 @@
++@@ -15,6 +18,211 @@
+  //
+  // llama_memory_hybrid_idx
+  //
+@@ -541,6 +1389,7 @@
+ +    char * staging = nullptr;
+ +    ggml_backend_scatter_kv_rows_t scatter = nullptr;
+ +    ggml_tensor * scratch = nullptr;
+++    llama_kv_tier * tier = nullptr;
+ +
+ +    std::vector<int32_t> slot;
+ +    std::vector<int32_t> cell;
+@@ -602,11 +1451,33 @@
+ +        packed_rows += count;
+ +    }
+ +
+++    // CPU attention uses physical cell ids. Only a hot-cache miss needs the host page on GPU.
+++    static bool fetch(ggml_tensor * dst, llama_kv_tier * tier, const qsa_hot * cache) {
+++        const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
+++        for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+++            const int32_t id = ids[i];
+++            if (id >= 0 && (!cache || cache->slot[id] < 0) && !tier->load(dst->src[1], dst->src[2], id)) {
+++                std::fill_n(static_cast<int32_t *>(dst->data), ggml_nelements(dst), -1);
+++                return false;
+++            }
+++        }
+++        return true;
+++    }
+++
+++    static void fetch_host(ggml_tensor * dst, int ith, int, void * data) {
+++        if (!ith && fetch(dst, static_cast<llama_kv_tier *>(data), nullptr)) {
+++            memcpy(dst->data, dst->src[0]->data, ggml_nbytes(dst));
+++        }
+++    }
+++
+ +    static void fill(ggml_tensor * dst, int ith, int, void * data) {
+ +        if (ith != 0) {
+ +            return;
+ +        }
+ +        auto & cache = *static_cast<qsa_hot *>(data);
+++        if (cache.tier && !fetch(dst, cache.tier, &cache)) {
+++            return;
+++        }
+ +        const int64_t start_us = cache.timing ? ggml_time_us() : 0;
+ +        const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
+ +        auto * out = static_cast<int32_t *>(dst->data);
+@@ -718,7 +1589,7 @@
+  
+  llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+          const llama_model & model,
+-@@ -47,6 +232,7 @@
++@@ -47,6 +255,7 @@
+          type_r, type_s, rs_size,
+          n_seq_max, n_rs_seq, rs_replay, offload, unified,
+          filter_attn, filter_recr),
+@@ -726,7 +1597,7 @@
+      hparams_idx(model.hparams),
+      mem_idx(filter_idx == nullptr ? nullptr : [&] {
+          // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
+-@@ -63,13 +249,101 @@
++@@ -63,13 +272,166 @@
+          hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+          hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+  
+@@ -767,55 +1638,120 @@
+ +        return;
+ +    }
+ +
+-+    const uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
+-+    std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
+-+    for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+-+        auto * dev = model.dev_layer(il);
+-+        if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
+-+            continue;
+-+        }
+-+        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+-+        if (!ctx) {
+-+            throw std::runtime_error("failed to create QSA hot cache context");
+-+        }
+-+        auto & layer = hot[il];
+-+        layer = std::make_unique<qsa_hot>();
+-+        layer->timing = hp.qsa_log_every != 0;
+-+        layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
+-+        layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
+-+        ggml_format_name(layer->k, "cache_hot_k_l%u", il);
+-+        ggml_format_name(layer->v, "cache_hot_v_l%u", il);
+-+        constexpr size_t pack_limit = 4*1024*1024;
+-+        if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
+-+            auto * reg = ggml_backend_dev_backend_reg(dev);
+-+            if (reg) {
+-+                layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+-+            }
+-+            if (layer->scatter) {
+-+                auto *& buf = scratch[dev];
+-+                if (!buf) {
+-+                    buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
+-+                    ggml_set_name(buf, "cache_hot_pack");
+++    uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
+++    auto * tier = get_mem_attn()->get_tier();
+++    if (tier) {
+++        std::map<ggml_backend_dev_t, size_t> row_bytes;
+++        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+++            if (hp.dsv4_compress_ratios[il]) {
+++                row_bytes[model.dev_layer(il)] += ggml_row_size(type_k, hp.n_embd_k_gqa(il)) + ggml_row_size(type_v, hp.n_embd_v_gqa(il));
+++            }
+++        }
+++        for (auto & [dev, bytes] : row_bytes) {
+++            tier->track(dev, bytes);
+++        }
+++        hot_model = &model;
+++        capacity = tier->hot_rows(0, capacity, true);
+++    }
+++    allocate_hot(model, capacity, type_k, type_v);
+++}
+++
+++void llama_memory_hybrid_idx::use_host_rows() {
+++    hot_model = nullptr;
+++    hot.clear();
+++    hot_bufs.bufs.clear();
+++    std::vector<char>().swap(hot_staging);
+++}
+++
+++bool llama_memory_hybrid_idx::rebalance_hot(ggml_backend_sched_t sched) {
+++    if (!hot_model) {
+++        return false;
+++    }
+++    auto * kv = get_mem_attn();
+++    const uint32_t current = hot.empty() ? 0 : (uint32_t) hot.begin()->second->k->ne[2];
+++    const uint32_t requested = std::min(kv->get_size(), hot_model->hparams.qsa_hot_rows);
+++    const uint32_t target = kv->get_tier()->hot_rows(current, requested, false);
+++    if (target == current) {
+++        return false;
+++    }
+++
+++    // No graph may still read the old slots. The caller invalidates graph reuse.
+++    ggml_backend_sched_synchronize(sched);
+++    ggml_backend_sched_reset(sched);
+++    log_hot_stats();
+++    hot.clear();
+++    hot_bufs.bufs.clear();
+++    std::vector<char>().swap(hot_staging);
+++    allocate_hot(*hot_model, target, kv->type_k(), kv->type_v());
+++    return true;
+++}
+++
+++void llama_memory_hybrid_idx::allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v) {
+++    if (!capacity) {
+++        LLAMA_LOG_WARN("QSA tier: insufficient VRAM for hot rows, using host row attention\n");
+++        return;
+++    }
+++    const auto & hp = model.hparams;
+++    const uint32_t kv_size = get_mem_attn()->get_size();
+++    const bool no_alloc = hot_bufs.no_alloc;
+++    auto * tier = get_mem_attn()->get_tier();
+++    try {
+++        std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
+++        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+++            auto * dev = model.dev_layer(il);
+++            if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
+++                continue;
+++            }
+++            ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+++            if (!ctx) {
+++                throw std::runtime_error("failed to create QSA hot cache context");
+++            }
+++            auto & layer = hot[il];
+++            layer = std::make_unique<qsa_hot>();
+++            layer->tier = tier;
+++            layer->timing = hp.qsa_log_every != 0;
+++            layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
+++            layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
+++            ggml_format_name(layer->k, "cache_hot_k_l%u", il);
+++            ggml_format_name(layer->v, "cache_hot_v_l%u", il);
+++            constexpr size_t pack_limit = 4*1024*1024;
+++            if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
+++                auto * reg = ggml_backend_dev_backend_reg(dev);
+++                if (reg) {
+++                    layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+ +                }
+-+                layer->scratch = buf;
+-+            }
+-+        }
+-+        hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
+-+        if (!no_alloc) {
+-+            layer->slot.resize(kv_size, -1);
+-+            layer->cell.resize(capacity, -1);
+-+            layer->pinned.resize(capacity);
+-+        }
+-+        LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
+-+                ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
+-+    }
+-+    if (hot.empty()) {
+-+        LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
+-+    } else if (!no_alloc) {
+-+        hot_staging.resize(hot_staging_size());
+-+        for (auto & entry : hot) {
+-+            entry.second->staging = hot_staging.data();
+-+        }
+++                if (layer->scatter) {
+++                    auto *& buf = scratch[dev];
+++                    if (!buf) {
+++                        buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
+++                        ggml_set_name(buf, "cache_hot_pack");
+++                    }
+++                    layer->scratch = buf;
+++                }
+++            }
+++            hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
+++            if (!no_alloc) {
+++                layer->slot.resize(kv_size, -1);
+++                layer->cell.resize(capacity, -1);
+++                layer->pinned.resize(capacity);
+++            }
+++            LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
+++                    ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
+++        }
+++        if (hot.empty()) {
+++            LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
+++        } else if (!no_alloc) {
+++            hot_staging.resize(hot_staging_size());
+++            for (auto & entry : hot) {
+++                entry.second->staging = hot_staging.data();
+++            }
+++        }
+++    } catch (const std::exception & e) {
+++        if (!tier) {
+++            throw;
+++        }
+++        use_host_rows();
+++        LLAMA_LOG_WARN("QSA tier: %s, using host row attention\n", e.what());
+ +    }
+ +}
+ +
+@@ -831,7 +1767,7 @@
+  
+  llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+      // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
+-@@ -152,6 +426,13 @@
++@@ -152,6 +514,13 @@
+  void llama_memory_hybrid_idx::clear(bool data) {
+      llama_memory_hybrid::clear(data);
+  
+@@ -845,7 +1781,7 @@
+      if (mem_idx) {
+          mem_idx->clear(data);
+          mem_idx_stale_set(-1, 0);
+-@@ -161,6 +442,9 @@
++@@ -161,6 +530,9 @@
+  // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
+  // so an edit at p0 leaves every pool that ends before p0 alone.
+  void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0) {
+@@ -855,7 +1791,7 @@
+      p0 = std::max<llama_pos>(p0, 0);
+  
+      if (seq_id < 0) {
+-@@ -246,6 +530,17 @@
++@@ -246,6 +618,17 @@
+  
+  std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
+      std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
+@@ -873,7 +1809,7 @@
+  
+      if (mem_idx) {
+          for (const auto & buft_size : mem_idx->memory_breakdown()) {
+-@@ -366,6 +661,14 @@
++@@ -366,6 +749,14 @@
+  
+  namespace {
+  
+@@ -888,12 +1824,15 @@
+  // The last padded pool is always unused.
+  uint32_t kpool_pad(uint32_t n_pool) {
+      return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+-@@ -380,7 +683,49 @@
++@@ -380,7 +771,52 @@
+  
+  }
+  
+ -llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+ +void llama_memory_hybrid_idx::log_hot_stats() const {
+++    if (auto * tier = get_mem_attn()->get_tier()) {
+++        tier->log();
+++    }
+ +    if (hot.empty()) {
+ +        return;
+ +    }
+@@ -939,7 +1878,7 @@
+  
+  const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
+      GGML_ASSERT(kpool_lay != nullptr);
+-@@ -621,6 +966,12 @@
++@@ -621,6 +1057,12 @@
+  
+      // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
+      if (res && kpool_track()) {
+@@ -952,7 +1891,7 @@
+          mem->kpool_layout_update();
+          if (!kpool_st) {
+              kpool_st = std::make_unique<kpool_state>();
+-@@ -650,6 +1001,131 @@
++@@ -650,6 +1092,148 @@
+  
+  const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
+      return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+@@ -1012,9 +1951,15 @@
+ +            fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity, max_queries);
+ +}
+ +
+++bool llama_memory_hybrid_idx_context::finish_tier() const {
+++    auto * tier = mem->get_mem_attn()->get_tier();
+++    return !tier || tier->finish();
+++}
+++
+ +uint32_t llama_memory_hybrid_idx_context::qsa_prompt_group() const {
+ +    const auto & hp = mem->hparams_idx;
+-+    if (!hp.qsa_hot_split || mem->hot.empty() || hp.qsa_hot_rows >= mem->get_mem_attn()->get_size()) {
+++    const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
+++    if (!hp.qsa_hot_split || !capacity || capacity >= mem->get_mem_attn()->get_size()) {
+ +        return 8;
+ +    }
+ +    const int64_t block = hp.indexer_kpool;
+@@ -1024,7 +1969,7 @@
+ +        const int64_t slots = hp.qsa_compact_rows ?
+ +                GGML_PAD(std::min(pools, n*picks)*block + n*(block - 1), 256) :
+ +                n*GGML_PAD(picks*block + block - 1, 256);
+-+        if (slots <= hp.qsa_hot_rows) {
+++        if (slots <= capacity) {
+ +            return n;
+ +        }
+ +    }
+@@ -1048,15 +1993,26 @@
+ +
+ +ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
+ +        ggml_tensor * k_write, ggml_tensor * v_write, ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const {
+++    auto host_attention = [&]() {
+++        auto * tier = mem->get_mem_attn()->get_tier();
+++        if (tier && rows) {
+++            ggml_tensor * args[] = { rows, k_write, v_write };
+++            rows = ggml_custom_4d(g.ctx0, GGML_TYPE_I32, rows->ne[0], rows->ne[1], 1, 1, args, 3,
+++                    llama_memory_hybrid_idx::qsa_hot::fetch_host, 1, tier);
+++            ggml_backend_sched_set_tensor_backend(g.sched, rows, g.backend_cpu);
+++            g.cb(rows, "qsa_host_rows", il);
+++        }
+++        return g.backend_cpu;
+++    };
+ +    const auto it = mem->hot.find(il);
+ +    if (!rows || it == mem->hot.end()) {
+-+        return g.backend_cpu;
+++        return host_attention();
+ +    }
+ +
+ +    auto & cache = *it->second;
+ +    // Use the reserved context size so the prompt graph does not change as the history grows.
+ +    if (std::min<int64_t>(ggml_nelements(rows), mem->get_mem_attn()->get_size()) > cache.k->ne[2]) {
+-+        return g.backend_cpu;
+++        return host_attention();
+ +    }
+ +
+ +    cache.backend = nullptr;
+@@ -1068,7 +2024,7 @@
+ +        }
+ +    }
+ +    if (!cache.backend) {
+-+        return g.backend_cpu;
+++        return host_attention();
+ +    }
+ +
+ +    // The writes are dependencies. The attention consumes the new list on the same backend stream as the fills.
+@@ -1084,7 +2040,7 @@
+  }
+  
+  uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
+-@@ -727,18 +1203,22 @@
++@@ -727,18 +1311,22 @@
+          st.generation = 1;
+      }
+      st.is_new.resize(lay.n_pool_real, 0);
+@@ -1113,7 +2069,7 @@
+              ++st.n_new;
+          }
+      };
+-@@ -915,9 +1395,8 @@
++@@ -915,9 +1503,8 @@
+      }
+  
+      // pools are laid out per sequence
+@@ -1125,7 +2081,7 @@
+  
+      int32_t * pcell = (int32_t *) pool_cells->data;
+      int32_t * pidx  = (int32_t *) pool_idxs->data;
+-@@ -929,15 +1408,17 @@
++@@ -929,15 +1516,17 @@
+          std::fill(npos, npos + 4*n_new_g, 0);
+      }
+  
+@@ -1146,7 +2102,7 @@
+  
+          for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+              const uint32_t j = sq.pools[pi];
+-@@ -970,27 +1451,29 @@
++@@ -970,27 +1559,29 @@
+                  continue;
+              }
+  
+@@ -1182,7 +2138,7 @@
+              }
+              GGML_ASSERT(pad_cell < n_cells);
+              for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1000,7 +1483,6 @@
++@@ -1000,7 +1591,6 @@
+          }
+      }
+  
+@@ -1190,7 +2146,7 @@
+      for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+          pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+          for (uint32_t k = 0; k < kpool; ++k) {
+-@@ -1019,13 +1501,19 @@
++@@ -1019,13 +1609,19 @@
+              const llama_pos    p = ubatch->pos[i];
+  
+              T * row = data + (size_t) i*n_pool;
+@@ -1215,18 +2171,21 @@
+  
+              // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+              if (gm != nullptr) {
++diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+ --- a/src/llama-memory-hybrid-idx.h
+ +++ b/src/llama-memory-hybrid-idx.h
+-@@ -84,6 +84,8 @@
++@@ -84,6 +84,10 @@
+  
+      // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+      bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+ +    bool get_kpool_pin_edges() const { return hparams_idx.indexer_kpool_pin_edges; }
+ +    void log_hot_stats() const;
+++    void use_host_rows();
+++    bool rebalance_hot(ggml_backend_sched_t sched);
+  
+      // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+      // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+-@@ -119,6 +121,13 @@
++@@ -119,6 +123,15 @@
+      void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+  
+  private:
+@@ -1236,15 +2195,18 @@
+ +    llama_memory_bufs hot_bufs;
+ +    std::vector<char> hot_staging;
+ +    size_t hot_staging_size() const;
+++    const llama_model * hot_model = nullptr;
+++    void allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v);
+ +
+      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+      // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+      void state_drop(llama_seq_id seq_id);
+-@@ -203,6 +212,15 @@
++@@ -203,6 +216,16 @@
+  
+      // nullptr with no indexer
+      const llama_kv_cache_context * get_idx() const;
+ +
+++    bool finish_tier() const;
+ +    void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
+ +
+ +    static constexpr uint32_t max_qsa_chunks = 32;
+@@ -1256,6 +2218,19 @@
+  
+      // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
+      uint32_t get_n_stream() const;
++diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
++--- a/src/llama-memory.cpp
+++++ b/src/llama-memory.cpp
++@@ -114,6 +114,8 @@
++ 
++ // collects the tensors that a state write visits, without keeping the data
++ struct llama_memory_tensors_writer : public llama_io_write_i {
+++    tensor_mode mode() const override { return tensor_mode::expose; }
+++
++     std::set<ggml_tensor *> tensors;
++     size_t size = 0;
++ 
++diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+ --- a/src/llama-moe-cache.cpp
+ +++ b/src/llama-moe-cache.cpp
+ @@ -1105,6 +1105,9 @@
+@@ -1438,6 +2413,7 @@
+  
+          llama_moe_cache_lookup res;
+          res.il    = il;
++diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+ --- a/src/llama-moe-cache.h
+ +++ b/src/llama-moe-cache.h
+ @@ -1,6 +1,7 @@
+@@ -1466,6 +2442,7 @@
+  
+      // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
+      // for borrowed layers, the banks of the graph being built, nullptr if it has none
++diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+ --- a/src/models/qwen4exp.cpp
+ +++ b/src/models/qwen4exp.cpp
+ @@ -4,7 +4,9 @@
+@@ -1499,7 +2476,7 @@
+  }
+  
+  void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+-@@ -77,6 +93,56 @@
++@@ -77,6 +93,69 @@
+      if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
+          throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
+                                          hparams.indexer_kpool, hparams.indexer_top_k));
+@@ -1516,7 +2493,20 @@
+ +            throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
+ +        }
+ +        hparams.moe_cache_lora_split = split != 0;
+-+        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
+++        const uint32_t disk = qwen4exp_retrieval_param("LLAMA_KV_DISK_ENABLE");
+++        if (disk > 1) {
+++            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE must be 0 or 1");
+++        }
+++        hparams.qsa_disk = disk && hparams.indexer_kpool;
+++        if (hparams.qsa_disk) {
+++            hparams.qsa_ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
+++            hparams.qsa_vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
+++            hparams.qsa_ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
+++        }
+++        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS", hparams.qsa_disk ? 16640 : 0);
+++        if (hparams.qsa_disk && !hparams.qsa_hot_rows) {
+++            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE requires positive LLAMA_QSA_HOT_ROWS or leave it unset");
+++        }
+ +        if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
+ +            throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
+ +        }
+@@ -1556,7 +2546,7 @@
+      }
+      // the reference groups the visible tokens in cache order and always keeps the tail
+      hparams.indexer_kpool_row         = 2; // raw key | pooled key
+-@@ -871,11 +937,13 @@
++@@ -871,11 +950,13 @@
+          return res;
+      }
+  
+@@ -1575,7 +2565,7 @@
+      }
+  
+      // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+-@@ -884,11 +952,11 @@
++@@ -884,11 +965,11 @@
+      // the query tile of the flash attention kernels
+      // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+      // the growing graphs of a prompt then re-plan it at every ubatch
+@@ -1589,7 +2579,7 @@
+      }
+  
+      ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+-@@ -938,7 +1006,7 @@
++@@ -938,7 +1019,7 @@
+      inp->n_new = mctx_hyb->get_n_kpool_new();
+      // the top blocks plus the tail
+      inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+@@ -1598,7 +2588,7 @@
+  
+      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+      ggml_set_input(inp->new_pool_idxs);
+-@@ -1020,6 +1088,10 @@
++@@ -1020,6 +1101,10 @@
+      return res;
+  }
+  
+@@ -1609,7 +2599,7 @@
+  // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
+  // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
+  // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
+-@@ -1052,14 +1124,30 @@
++@@ -1052,14 +1137,30 @@
+      auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+  
+      // pool only the blocks this ubatch completes or regroups
+@@ -1644,7 +2634,7 @@
+      }
+      pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+      pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+-@@ -1073,6 +1161,9 @@
++@@ -1073,6 +1174,9 @@
+      // the older pools come from the rows earlier ubatches wrote
+      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+@@ -1654,7 +2644,7 @@
+      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+      cb(pooled, "indexer_k", il);
+  
+-@@ -1137,12 +1228,19 @@
++@@ -1137,12 +1241,19 @@
+      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+      // which is the lightning indexer with every head weight set to that scale
+      ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+@@ -1674,7 +2664,7 @@
+  
+      // flash attention requires an f16 mask
+      const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-@@ -1154,7 +1252,7 @@
++@@ -1154,7 +1265,7 @@
+          GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+  
+          const int64_t n_group = inp_kpool->n_group;
+@@ -1683,7 +2673,7 @@
+  
+          *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                  inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
+-@@ -1164,9 +1262,13 @@
++@@ -1164,9 +1275,13 @@
+                  inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+          cb(sel, "indexer_sel", il);
+  
+@@ -1700,7 +2690,7 @@
+  
+          return sel;
+      }
+-@@ -1176,7 +1278,12 @@
++@@ -1176,7 +1291,12 @@
+  
+          ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+@@ -1714,7 +2704,7 @@
+          cb(sel, "indexer_sel", il);
+  
+          return sel;
+-@@ -1266,19 +1373,16 @@
++@@ -1266,19 +1386,16 @@
+  
+      const auto * mctx_cur = inp->mctx;
+  
+@@ -1739,7 +2729,7 @@
+      ggml_tensor * cur = nullptr;
+      if (sel_rows) {
+          // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
+-@@ -1294,7 +1398,34 @@
++@@ -1294,7 +1411,34 @@
+          q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+          cb(q, "q_qsa", il);
+  
+@@ -1775,7 +2765,7 @@
+          cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+      } else {
+          // the selection replaces the kq_mask: split it into the streams of the K view
+-@@ -1303,7 +1434,7 @@
++@@ -1303,7 +1447,7 @@
+          sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+          cb(sel, "kq_mask_qsa", il);
+  
+@@ -1784,6 +2774,7 @@
+      }
+      cb(cur, "kqv_out", il);
+  
++diff --git a/tests/llama-context/cases-kv.cpp b/tests/llama-context/cases-kv.cpp
+ --- a/tests/llama-context/cases-kv.cpp
+ +++ b/tests/llama-context/cases-kv.cpp
+ @@ -11,6 +11,7 @@
+@@ -1885,6 +2876,7 @@
+      cases.push_back(std::make_unique<case_state_partial_size>());
+      cases.push_back(std::make_unique<case_state_restore_failure>());
+      cases.push_back(std::make_unique<case_state_rotation>());
++diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+ --- a/tests/test-backend-ops/attention.cpp
+ +++ b/tests/test-backend-ops/attention.cpp
+ @@ -1288,6 +1288,10 @@
+@@ -1909,6 +2901,7 @@
+      // 8-row lists shorter than the cache but long enough for the mask opt
+      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
+      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));
++diff --git a/tests/test-backend-ops/common.cpp b/tests/test-backend-ops/common.cpp
+ --- a/tests/test-backend-ops/common.cpp
+ +++ b/tests/test-backend-ops/common.cpp
+ @@ -1500,6 +1500,11 @@
+@@ -1923,6 +2916,7 @@
+      // duplicate the op
+      for (int i = 1; i < n_runs; i++) {
+          ggml_graph_add_node(gf, out);
++diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+ --- a/tests/test-backend-ops/fusion.cpp
+ +++ b/tests/test-backend-ops/fusion.cpp
+ @@ -2732,6 +2732,52 @@
+@@ -2003,6 +2997,7 @@
+  
+      // RMS_NORM and fused variants at decode and prefill shapes
+      for (int64_t n_tokens : {1, 512}) {
++diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+ --- a/tools/llama-bench/llama-bench.cpp
+ +++ b/tools/llama-bench/llama-bench.cpp
+ @@ -376,6 +376,8 @@

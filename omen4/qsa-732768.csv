@@ -1,0 +1,5 @@
+tool,model,backend,adapter,context_cells,prefill_tokens,generated_tokens,timed_decode_steps,first_decode_visible,index_layers,index_head_size,index_type,index_row_bytes,index_tensor_mib,block_tokens,complete_blocks_at_prefill,tail_tokens_at_prefill,active_hot_rows,first_decode_selected_blocks,first_decode_logical_rows,first_decode_skipped_pct
+llama-bench,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,none,1048576,732768,128,128,732769,1,128,q4_0,144,144.0,128,5724,96,0,16,2145,99.71
+llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,128,5724,96,0,16,2145,99.71
+llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,128,5724,96,17408,16,2145,99.71
+llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,4,183192,0,0,512,2049,99.72

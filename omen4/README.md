@@ -2,6 +2,108 @@
 
 This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
 
+## Routed experts and CUDA host memory
+
+Use the latest source ZIP or apply [budget-to-direct.patch](budget-to-direct.patch) to the dual-budget release. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
+
+Qwen4Exp uses the original routed expert weights. It creates no hot expert replicas, performs no cache warmup and borrows no compute buffers for expert storage. Legacy cache size and CPU share arguments are ignored. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
+
+Keep `-ngl 99 -ot ".ffn_.*_exps.=CPU" --moe-cache-fit -fit on`. On one CUDA GPU the fitter can lower the layer count to fit the model, context, workspace and reserve. Check `stage=placement` for the reduced layer count. Use `-fit off` to keep a fixed request.
+
+Set `$env:LLAMA_GPU_PINNED_MIB = '16384'` or pass `-DGPU_PINNED_MIB=16384` with the budget manager enabled. This caps CUDA host weights and eligible resident CPU state per model. Zero disables this pool. Fixed projections and shared experts have priority over routed experts, followed by the input embedding. Direct loading splits whole tensors between CUDA_Host and CPU. In auto mode mapped weights can be registered in place. Host KV, index and recurrent state use whole buffers when eligible. Tiered KV pages remain pageable. L2 and staging use the separate `LLAMA_KV_PINNED_MIB` limit. The pool excludes compute buffers, driver allocations and adapters. Check `stage=pin` and `stage=weights` for the actual amounts.
+
+[16 synthetic cases](pin-matrix.csv) cover both loader paths, partial capacity, registration failure, fallback and state placement. [40,000-token regressions](direct-regression.csv) compare 17,664 sampled logits per mode against the previous build. These runs used CPU simulation without real CUDA hardware or 35B weights.
+
+## RAM and VRAM budgets
+
+
+Qwen4Exp defaults to `LLAMA_MEMORY_BUDGET=1`. The manager budgets physical RAM and each discrete GPU independently. L1 consumes VRAM while its backing K/V remains on the host. Windows shared GPU memory consumes RAM. With tiering enabled, device fitting and L1 use the larger of the device's `--fit-target` and `LLAMA_KV_DISK_VRAM_RESERVE_MIB`. On the server with automatic fitting, the defaults give 1024 MiB. Devices share the hot-row count of the most constrained GPU. Model placement remains fixed after initialization. Runtime pressure controls L1, L2 and L3 with `LLAMA_KV_DISK_ENABLE=1`.
+
+When the new cap is unset, `LLAMA_MOE_PIN_MAX_MIB=18432` limits automatic direct loading and mapped expert registration. Available RAM, future compute buffers measured during fitting, K/V working sets, existing registrations and backend limits can reduce the eligible amount. On Windows, the mapped registration cap is divided among the backend's participating devices. Zero disables both automatic paths. Explicit `-lm dio` and `-lm none` still request host buffers. Set `LLAMA_MEMORY_BUDGET=0` to restore the previous policy.
+
+Check `Memory budget` logs for fitting, registration and loaded buffer sizes. Mapped buffers and paged history describe address ranges. Check `QSA tier total` for resident K/V. The `MoE shared` line separates shared expert weights from routed expert pin statistics. `-ot ".ffn_.*_exps.=CPU"` leaves `_shexp` weights with their layers. A positive `layers` equal to `gpu_layers` confirms discrete device buffers for all shared layers. Host buffers include CUDA_Host. These are storage locations, independent of individual kernel placement.
+
+Use `"-DPROFILES=tier_v10_legacy_budget;tier_v10"` with the comparison command below. `cache.csv` reports the first GPU and the aggregate shared expert counts. The log lists every GPU. The previous [19 simulated fit cases](budget-fit.csv) exercise separate pressure and limits on a 40-layer synthetic fixture. Cache allocation columns are historical. No full-size host weights were allocated.
+
+Historical data from the dual-budget build. [Four budget regression runs](budget-regression.csv) compared auto and dio loading with an adaptive L3 or a forced 192 MiB cap. A synthetic one-QSA-layer MoE model on CPU simulation processed 732,768 input tokens and 128 single-token steps per run. The fixture used 128-token blocks, Top-3 and no LoRA. The capped runs performed file reads and writes. All four matched the prior pinning build byte for byte on 39,296 sampled logits. The simulated GPU cannot measure Windows throughput or driver residency.
+
+## CUDA host memory and expert loading
+
+The [Windows guide](README.zh-CN.md) includes PowerShell log filters.
+
+For CUDA, keep `--moe-cache-fit` and initially omit `-lm`. On single-stream Qwen4Exp with disk paging and row-list Flash Attention, the loader can now choose direct host buffers when the weights fit alongside the nonpageable context, compute buffers, a K/V working set and a reserve. `LLAMA_MOE_CACHE_FIT_KV_MIB` defaults to 1024 MiB. It only sets the K/V working set for this estimate. Set it to zero to restore full-history accounting. The index stays in the estimate, and the regular memory report retains the full K/V size. Draft and MTP setups retain full-history accounting. The automatic pin estimate reserves the larger of 4096 MiB and the configured RAM reserve, plus the expert guard, the KV pin budget and 128 MiB. Runtime paging still follows available memory and the optional L3 cap.
+
+- `MoE pin fit` reports the proposed RAM requirement and available memory. `MoE pin: load_mode=...` reports unique routed host expert bytes in MiB. Compare `cuda_host_mib + registered_mib` with `host_experts_mib`. The first two cover actual CUDA host buffers and in-place registrations held by this context. WDDM can defer residency until device access. Task Manager shared GPU memory includes other resources.
+- With enough RAM, try `-lm dio` to request host buffers while loading GGUF via direct I/O. `-lm none` also requests host buffers and uses buffered reads. Both override the automatic RAM decision. Explicit `-lm auto` keeps automatic mapping and permits in-place registration. `-lm mmap` skips registration. Check `--no-host`, `GGML_CUDA_NO_PINNED` and `GGML_CUDA_REGISTER_HOST` if the counters stay at zero.
+- `LLAMA_KV_PINNED_MIB` defaults to 32 MiB per tiered context for KV staging and L2 copies. Check `QSA pinned policy`, `QSA pinned` and `QSA pinned total` separately. Following a complete KV allocation failure the runtime uses pageable memory and retries after 256 microbatches, doubling the interval up to 4096. Explicitly disabled or unsupported buffers skip retries. Model weights keep their load-time placement.
+- Compare `"-DPROFILES=tier_v10_fullfit;tier_v10"` using the command below. The first run counts all K/V, the second uses `-DMOE_CACHE_FIT_KV_MIB=1024` by default. `tier_v10_dio` explicitly requests `-lm dio`. Check the expert fields in `cache.csv`, disk read time and both rates. If the runs got the same host buffers they cannot isolate a pinning benefit.
+
+The [fit cases](pin-fit.csv) use a synthetic 40-layer shape with 10 QSA layers and a simulated CUDA backend on Apple M4 CPU. The fit harness supplies a 16384 MiB weight estimate and synthetic available RAM. At 25000 MiB available, the estimated requirement dropped from 27895 to 23831 MiB and the selected mode changed from `auto` to `dio`. These runs only measured the decision. They did not allocate 16 GiB.
+
+Historical data from the pinning release. The [four regression runs](pin-regression.csv) used CPU simulation, a separate synthetic one-QSA-layer MoE model, 1048576 positions, 732768 random input tokens and 128 single-token steps each. The fixture used 128-token blocks, three selected blocks, 16640 hot rows, zero RAM and VRAM reserves, and no LoRA. Each run matched all 39296 sampled logits byte for byte. The first pair injected an initial KV allocation failure. Only the new build retried successfully. The second pair compared failed expert registration and direct host placement with all experts fitting the mock cache. A separate short test with a 6 MiB cache and a CPU share of 0.4 triggered 48 misses, including 18 handled on CPU. These checks cover correctness and counters. They do not measure CUDA bandwidth, storage throughput, retrieval quality or Windows GPU performance.
+
+## 1M context and 40,000 input tokens
+
+For a single run with a LoRA, set the two paths as in the Windows guide and run the following command.
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" -DCTX=1048576 -DDEPTH=40000 -DPROFILES=tier_v10 -P omen4/compare.cmake
+```
+
+Each profile starts a separate process. The default profile is tier_v10. At a steady 30 tokens/s each prefill alone takes about 22 minutes and 13 seconds. The script tokenizes a seed of 260 records and uses `LLAMA_OMEN_PROMPT_TOKENS` in the child process to repeat or truncate the token sequence to exactly `DEPTH`, including a single initial BOS when applicable. `RECORDS` sets the seed size. Use `-DDEPTH=0` for the original record length. A custom `-DPROMPT=...` file always retains its natural length. Synthetic inputs can inflate cache hit rates. Use real documents to test recall.
+
+Check `Synthetic prefill complete` and `prompt eval time` in the log. Both must match the target before the script records a successful synthetic run in rates.csv. The first generated token is sampled from the final prompt logits, so 64 generated tokens normally give 63 timed decode steps. `check.cmake` uses llama-bench with `-c 1048576 -d 40000 -p 0 -n 128 -r 1` and verifies the last sequence position after prefill. The index-only operator check uses its own dimensions.
+
+For one stream, 10 QSA layers and 128-wide index keys, the cache stores one raw key and one pooled slot per position. The Q4_0 row is 256 elements, or 144 bytes. Each layer shares its index key across query heads. The tensor size in bytes is `layers * streams * cells * row_bytes`. The start-up log reports the actual dimensions under `QSA index`. The comparison includes these fields in cache.csv.
+
+| Index type | Bytes per layer per position | Rows for 40,000 positions (MiB) | Reserved tensor at 1,048,576 (MiB) | Tensor plus fixed cell arrays (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_0 | 144 | 54.93 | 1440 | 1492 |
+| Q8_0 | 272 | 103.76 | 2720 | 2772 |
+| F16 | 512 | 195.31 | 5120 | 5172 |
+
+`tensor_mib` covers the full capacity even after a shorter prefill. A pool size of four gives 10,000 complete summaries at the test depth. Their Q4_0 storage across 10 layers accounts for 6.87 MiB within this allocation. Increasing the pool size reduces the number of scores while the row allocation stays the same. The shared arrays in `cell_arrays_mib` hold positions, shifts, cell extensions and sequence masks. They use 52 MiB at 1M in this build. Dynamic trees, pool layouts, compute buffers, K/V, hot rows, weights and any separate draft context are additional costs. In tiered mode the index stays in host memory outside the disk cache cap. Check `mode=estimate` versus `mode=allocated` and measure process residency separately.
+
+A 40-layer synthetic shape with 10 QSA layers verified the estimates without allocating the weight or KV tensors. The [input length checks](qsa-732768.csv) used a separate 2.84M-parameter synthetic Qwen4Exp MoE fixture with one QSA layer on an Apple M4 CPU. The comparison used a synthetic attention LoRA. These tests cover input counts and index dimensions. They cannot predict the 35B model's speed on Pascal.
+
+The first decode step sees 732,769 tokens including the first generated token. Only the CPU mirror run used active hot slots. Its capacity of 17,408 rows covers eight selections of 2,048 rows plus 127 tail positions each, rounded up to a multiple of 256. For these length checks the tiered runs set RAM and VRAM reserves to zero. No SSD reads occurred. Use the Windows guide's reserves for normal service. In the native four-token run the first decode query selected 512 of 10,000 blocks plus one tail position, or 2,049 rows. The 99.72% skip figure describes logical selection only. It does not measure speedup or retrieval accuracy.
+
+## V10 - Batched QSA disk access
+
+Use the complete ZIP or apply [v9-to-v10.patch](v9-to-v10.patch) to V9 and rebuild. The [Windows guide](README.zh-CN.md) includes the PowerShell configuration. Enable `LLAMA_KV_DISK_ENABLE=1` and use the same single-stream Qwen4Exp setup as V9. Unset paging for models without QSA.
+
+- `LLAMA_KV_DISK_BATCH_KIB=256` groups first evictions into contiguous appends, publishing the slots only after a successful write. Updates reuse existing slots. QSA demand reads deduplicate missing pages, sort them by slot and coalesce adjacent ranges without reading intervening gaps. The limit is 4096 KiB. Use 0 for single-page I/O.
+- `LLAMA_KV_DISK_QUEUE_DEPTH=4` allows up to four foreground file ranges per Windows OVERLAPPED group. The supported range is 1 through 16. One selects synchronous I/O. POSIX uses one range at a time. Inference waits for the group. Background promotion retains the V9 rate limits.
+- `LLAMA_KV_DISK_MMAP=1` enables a read-only window of up to 64 MiB for foreground reads. It bypasses the explicit read queue while active. The view is released before writes. Mapping creation failure falls back to standard I/O. MSVC also catches in-page errors. POSIX storage faults in mapped memory can raise SIGBUS. Mapping defaults to off.
+- The GPU still receives host transfers over PCIe. With CUDA packing and pinned staging available, even a single contiguous pageable source goes through the pinned buffer. `pinned_upload_bytes` counts K/V payload from pinned sources, excluding slot metadata and expansion seeding.
+
+Use `"-DPROFILES=tier_v9;tier_v10;tier_v10_mmap;tier_v10_pack"` with the comparison below. Check `read_pages`, `read_runs`, `write_pages`, `write_calls`, `mmap_bytes`, `queue_peak` and `load_ms` in cache.csv alongside actual rates. The V10 pack profile uses normal file I/O. The mmap profile disables GPU packing. A run with no foreground file reads cannot measure cold-read speed. To force disk pressure for a separate test, use `-DKV_DISK_CACHE_MIB=32 -DKV_PINNED_MIB=0 -DKV_PREFETCH_MIB_S=0`. Return to the automatic budget for normal use.
+
+The [V10 trials](kv-io-v10.csv) used the synthetic V9 fixture, a 4 MiB pageable cap, no pinning or prefetch and three test orders. At the last sample, batching reduced foreground read ranges from 223687 to 90927 and writes from 1158 to 270 with unchanged byte counts. Median cumulative KV lookup and restoration times were 940.19 ms for single pages, 860.58 ms for batching and 878.65 ms with mapping. The samples can include OS cache hits. Each of the nine runs matched all 163840 V9 reference logits. This CPU simulation does not measure Windows queue performance, physical SSD throughput or Pascal CUDA performance.
+
+## V9 - KV promotion and pinned host cache
+
+Use the complete ZIP or apply [v8-to-v9.patch](v8-to-v9.patch) to a V8 tree and rebuild. From V7 at `a761107`, apply [v7-to-v8.patch](v7-to-v8.patch) first. The [Windows guide](README.zh-CN.md) includes the complete PowerShell build, server command and comparison. The [regression script](test-tier.cmake) checks the RAM path, eviction and write failures. Build and run `test-kv-tier` for a standalone test of automatic recovery with a real temporary file and simulated pressure.
+
+Enable this experimental path with `LLAMA_KV_DISK_ENABLE=1` on single-stream Qwen4Exp with Flash Attention row lists. Use a private local SSD directory for `LLAMA_KV_DISK_PATH`. The default is the system temporary directory. The first eviction creates an unencrypted temporary file. Full clear and destruction close it. The V9 profile performs synchronous single-page writes and demand reads. A write failure preserves the RAM page. A failed prefetch stops background reads. A failed demand read fails inference.
+
+| Setting | Default | Behavior |
+| --- | ---: | --- |
+| `LLAMA_KV_DISK_RAM_RESERVE_MIB` | 4096 | Base available host memory target. |
+| `LLAMA_KV_MOE_GUARD_MIB` | 512 | Add up to this much headroom for unpinned mapped experts. Zero removes this allowance. |
+| `LLAMA_KV_DISK_VRAM_RESERVE_MIB` | 512 | Target free VRAM. Low VRAM alone shrinks the GPU cache without writing to disk. |
+| `LLAMA_KV_DISK_CACHE_MIB` | 0 | Zero follows available RAM. A positive value is a soft cap on pageable QSA K/V only. |
+| `LLAMA_KV_PREFETCH_MIB_S` | 32 | Background logical read rate in MiB/s. Zero disables the worker. |
+| `LLAMA_KV_PINNED_MIB` | 32 | Budget for pinned transfer staging and hot row copies on the first GPU's host buffer type. Zero disables both. |
+
+The host index remains resident. Every 16 microbatches the runtime checks available memory. GPU misses first try the pinned cache. Rows compete for slots using decaying access counts for groups of 256 adjacent rows. Low RAM releases the pinned cache. The optional worker starts on first eviction. It restores cold pages to RAM when the available headroom exceeds the effective reserve by 128 MiB and the cap permits it. While a microbatch runs and for 250 ms afterwards, it only warms repeated accesses at one quarter of the configured rate. Idle cycles can restore other pages. Each cycle reads at most 8 MiB with a 50 ms delay. Prefetch yields during direct expert reads.
+
+GPU expansion happens between microbatches, after the device has enough space for the requested capacity plus the reserve and 128 MiB of headroom. The inference thread seeds up to one quarter of the new slots, at most 2048 per layer, using recently selected rows in pinned or ordinary RAM. This step reads no files. Pinned allocations can fall back to ordinary memory. Use the tier_disk comparison profile for the V8 demand paging policy. Set `LLAMA_KV_DISK_ENABLE=0` for the V7 examples below.
+
+Compare `"-DPROFILES=tier_disk;tier_prefetch;tier_v9"` using the V7 comparison command below. These runs use demand paging, add prefetch and the expert reserve, then add the pinned layer. Pass the settings above without the `LLAMA_` prefix as CMake options. In `cache.csv`, `read_bytes` counts foreground file reads and `prefetch_bytes` counts successful background reads. OS caching can satisfy either. Check `promoted_bytes`, `useful_pages`, `unused_pages`, `moe_pauses`, `l2_hits` and `seeded_rows` alongside the throughput in `rates.csv`. The GPU and pinned layer counters restart when their caches are recreated.
+
+The [V9 measurements](kvmem-v9.csv) use the synthetic V7 fixture and CPU backend simulation described below. The last sample was at 32993 visible tokens. All 163840 sampled logits matched V8 byte for byte in each run. With a 4 MiB pageable cap, a simulated 1 MiB pinned budget reduced foreground file reads from 1747.55 to 1241.66 MiB. At 6 MiB the combined RAM capacity could hold the approximately 9.06 MiB history. The cap prevented background reads in these trials. At equal combined budgets of 5, 6 and 7 MiB, using pageable memory alone produced fewer reads. The split configurations read 2.8% to 5.8% more. Compare tier_prefetch and tier_v9 on the device to check whether transfer gains justify pinning. Actual SSD traffic, model recall and throughput on a GTX 1050 Ti still require target hardware and weights.
+
 ## V7 - Bounded QSA attention and optional packed KV uploads
 
 V7 keeps the original QSA pooling and selection budget by default. The full history stays eligible for retrieval. Set a positive hot row capacity to enable the host history and device cache. The original command with no hot rows still uses ordinary KV placement. The measured capacity fallback below only applies to the tiered path.
@@ -17,10 +119,10 @@ cmake -S . -B build-cuda -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=ON -DCMAK
 cmake --build build-cuda --config Release --parallel 3 --target llama-server llama-completion
 $model = '../Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
 $lora = '../Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf'
-cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_off;tier_v6;tier;tier_pack" -DKV_HOT_ROWS=16640 -DBATCH=128 -DUBATCH=32 -DRECORDS=2600 -DQSA_LOG_EVERY=1 -P omen4/compare.cmake
+cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_off;tier_v6;tier;tier_pack" -DKV_HOT_ROWS=16640 -DBATCH=128 -DUBATCH=32 -DCTX=1048576 -DDEPTH=40000 -DQSA_LOG_EVERY=32 -P omen4/compare.cmake
 ```
 
-Use a prompt longer than the requested hot capacity to exercise replacement. The example writes 2600 records, and the actual token count depends on the tokenizer. For a quick startup check use the default 260 records. The comparison explicitly sets the split and pack flags per profile and uses 16640 rows when KV_HOT_ROWS is zero for tier trials. Ordinary server launches keep the tier off at zero. All four tier profiles use the same BATCH and UBATCH. Check `rates.csv` for speed and `cache.csv` for the number of sampled microbatches, sampled capacity fallbacks and the last available cumulative counters. Empty fields indicate missing samples. Warmup may be included. Repeat with a lower log frequency to check logging overhead.
+Use a prompt longer than the requested hot capacity to exercise replacement. Each selected profile prefills 40,000 tokens. Use an explicit smaller DEPTH for a quick startup check. The comparison explicitly sets the split and pack flags per profile and uses 16640 rows when KV_HOT_ROWS is zero for tier trials. Ordinary server launches keep the tier off at zero. All four tier profiles use the same BATCH and UBATCH. Check `rates.csv` for speed and `cache.csv` for the number of sampled microbatches, sampled capacity fallbacks and the last available cumulative counters. Empty fields indicate missing samples. Warmup may be included. Repeat with a lower log frequency to check logging overhead.
 
 For a direct server trial use the same model and adapter paths from the build example. This example binds to loopback. Set `LLAMA_QSA_HOT_PACK` to 1 separately for the experimental CUDA path. Set `LLAMA_QSA_HOT_ROWS` to 0 to return to normal placement.
 
@@ -33,7 +135,7 @@ $env:LLAMA_QSA_LOG_EVERY = '16'
 $env:LLAMA_QSA_HOT_ROWS = '16640'
 $env:LLAMA_QSA_HOT_SPLIT = '1'
 $env:LLAMA_QSA_HOT_PACK = '0'
-& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 510000 -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-v7.log
+& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -t 4 -c 1048576 -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-v7.log
 ```
 
 ### How the tier works
@@ -41,7 +143,7 @@ $env:LLAMA_QSA_HOT_PACK = '0'
 * A grouped list covers up to eight queries. When a layer cannot fit the padded lists, it processes smaller sets of queries and joins their outputs in order. The FFN and expert microbatch stay intact. Each layer uses at most 32 attention chunks. A single list that cannot fit or a plan needing more chunks retains the CPU fallback. The mask path also stays on the host for tiered KV. With compact lists, block size 4 and budget 2048, eight worst-case queries need 16640 slots after alignment. For ten layers with two 256-wide KV heads and Q4_0, this reserves about 91.4 MiB of hot K/V in total.
 * On supported NVIDIA CUDA backends, packing batches fragmented destination ranges into records of a 32-bit slot and the original K/V bytes. The upload and scatter share the attention stream. One contiguous destination range keeps the direct copies. Each enabled device uses one shared 4 MiB scratch buffer. The shared host staging area has room for one slot number per hot row. An unavailable scatter operation or incompatible row width keeps direct copies. A fill with misses still waits for the backend before sharing staging with another fill.
 * `QSA sample` gives the largest padded query count per row attention in `max_chunk_queries`. `QSA hot timing` counts fills across layers and chunks, separating single-token and multi-token inputs. `copies` counts hot upload calls. `scatters` counts packed launches. Add `slot_bytes` to `copied_bytes` to include slot metadata. `plan_submit_ms` covers CPU lookup, packing and submission. `wait_ms` covers the existing synchronization. Set LLAMA_QSA_LOG_EVERY to 0 to disable timing and samples.
-* `MoE cache total` adds `uploaded_bytes`, the current borrowed expert capacity in `borrowed_bytes`, and host lookup statistics. `ids_wait_ms` includes ID readback and waiting for earlier work. `plan_ms` covers routing and planning. `submit_ms` includes host staging and upload submission. In-graph lookups can increase the hit and miss totals without increasing `host_lookups`. Host times can include device waits and overlapping operations. Use a GPU profiler for kernel durations.
+* `MoE pin` reports routed weights. Expect `cache=0 replica_mib=0 borrowed_bytes=0` across the fields.
 
 ### Local V7 validation
 
@@ -59,24 +161,22 @@ The QSA restore and 29-query replay case passed with Q4_0, Q8_0 and F16. CPU arc
 
 ## V6 - Diagnose low GPU activity with a LoRA
 
-The comparison runs llama-completion sequentially with the same model, LoRA, seeded sampler chain, text, 64 output tokens, quantized KV, Flash Attention and expert placement. It saves rates.csv and numbered logs under build-omen4-results. It excludes HTTP, chat templates and server prompt reuse. Replace the synthetic text with `"-DPROMPT=D:/docs/sample.txt"` to replay a local prompt. Check prompt token counts and keep the text within each tested context. Check the actual cache MiB, batch and load mode in each log because automatic fitting depends on free memory. Use `-DMOE_CACHE_MIB=256` to fix the requested expert budget when there is enough free VRAM. Compare repeated runs in reverse order to check for thermal throttling.
+The comparison runs llama-completion sequentially with the same model, LoRA, seeded sampler chain, text, 64 output tokens, quantized KV, Flash Attention and expert placement. It saves rates.csv and numbered logs under build-omen4-results. It excludes HTTP, chat templates and server prompt reuse. Replace the synthetic text with `"-DPROMPT=D:/docs/sample.txt"` to replay a local prompt. Check prompt token counts and keep the text within each tested context. Check layer counts and load modes before comparing results.
 
 | Profile | Difference from current |
 | --- | --- |
-| previous | V5 behavior for grouped lists and LoRA splitting in this build. Runtime logging stays on. |
-| current | 510000 context, 99 GPU layers requested, routed weights on CPU, automatic expert cache, CPU share 0.4, native pooling, hot rows off. |
-| share0 | Set CPU share to zero. |
+| previous | Alias for compact_off. |
+| current | 1048576 context, 99 GPU layers requested, routed weights on CPU, native pooling, hot rows off. |
 | short | Reserve 32768 cells for the same prompt. |
-| split_off, compact_off | Turn off just the LoRA optimization or grouped list optimization. |
+| compact_off | Turn off grouped list compaction. |
 | pascal_off | Disable the experimental Pascal row kernel. Check whether the probe switched to a mask. |
 | ub128 | Set batch 512 and microbatch 128. |
-| cache_off | Disable automatic expert cache fitting and the expert cache. |
 | tier_off | Matched batch sizes with normal KV placement. |
 | tier_v6 | Host QSA history and hot rows with splitting and packing off. |
 | tier | Same hot capacity with attention splitting on. |
 | tier_pack | Same split path with experimental packed CUDA uploads. |
 
-The first four profiles run by default. For a second pass choose specific profiles, for example `cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;ub128;tier;cache_off" -P omen4/compare.cmake`. Use `-DCTX=32768` for shorter-context trials. To fix a smaller GPU layer request use `-DLAYERS=5`. For a baseline from an older source tree, run its compatible llama-completion using `-DBIN_DIR=...` with the same input and flags.
+The default profile is tier_v10. For a second pass choose specific profiles, for example `cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;ub128;tier" -P omen4/compare.cmake`. Use `-DCTX=32768 -DDEPTH=8192` for shorter-context trials, including the short profile. To fix a smaller GPU layer request use `-DLAYERS=5`. For a baseline from an older source tree, run its compatible llama-completion using `-DBIN_DIR=...` and an identical custom prompt file. Older binaries lack synthetic seed expansion.
 
 ### Run the server
 
@@ -86,27 +186,27 @@ The following local example retains the model, adapter, context, expert placemen
 Remove-Item Env:LLAMA_KV_ROWS_DISABLE -ErrorAction SilentlyContinue
 $env:LLAMA_QSA_LOG_EVERY = '16'
 $env:LLAMA_QSA_COMPACT_ROWS = '1'
-$env:LLAMA_MOE_CACHE_LORA_SPLIT = '1'
+$env:LLAMA_GPU_PINNED_MIB = '16384'
 $env:LLAMA_QSA_BLOCK_SIZE = '0'
 $env:LLAMA_QSA_TOP_BLOCKS = '0'
 $env:LLAMA_QSA_HOT_ROWS = '0'
-& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -cmoe --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 510000 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-server.log
+& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -cmoe --moe-cache-fit -t 4 -c 1048576 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-server.log
 ```
 
-Use `nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,clocks.sm,temperature.gpu --format=csv -l 1` in a second terminal. On Windows look at the CUDA or Compute engine and shared GPU memory. Check system RAM, disk activity and hard page faults. Loading 3 GiB of buffers alone says little about time spent computing. If the model is spilling into shared GPU memory or the OS is paging, test the short profile and fewer GPU layers before raising the expert cache budget.
+Use `nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,clocks.sm,temperature.gpu --format=csv -l 1` in a second terminal. On Windows look at the CUDA or Compute engine and shared GPU memory. Check system RAM, disk activity and hard page faults. Loading 3 GiB of buffers alone says little about time spent computing. If the model is spilling into shared GPU memory or the OS is paging, test the short profile and fewer GPU layers.
 
 ### Read the logs
 
 * `QSA config` reports the actual pooling ratio and budget and whether row lists are enabled. Verify the GGUF architecture. With another architecture, setting LLAMA_QSA_LOG_EVERY explicitly prints an inactive message. The first sample can be warmup.
 * `QSA sample` describes the last query in a sampled microbatch. The default period is 32 microbatches, with a sample on the first call and on transitions between one and multiple tokens. Use 1 for detailed debugging and 0 to disable periodic reporting. A singleton can also be a prompt remainder.
 * `logical_selected` counts complete selected blocks plus the unfinished tail, using the query's actual causal rank and top-k budget. `skipped` is the fraction of visible rows outside that selection. Short prompts often skip nothing. A mask can still scan all keys. `list_slots` is the largest padded row-list allocation in the sampled graph. Grouped prompt lists combine several queries. Compact mode bounds the union by the number of pools and rounds once per group. It preserves the learned block size and selection budget.
-* `FA`, `rows`, `index` and `MM_ID` show GPU-assigned nodes over all nodes for Flash Attention, its row-list subset, the indexer and expert matrix multiplies. These counts describe placement. A split path can have both CPU and GPU nodes even when the CPU receives no misses. Use the GPU time series and rates.csv to judge speed.
+* `FA`, `rows`, `index` and `MM_ID` show GPU-assigned nodes over all nodes for Flash Attention, its row-list subset, the indexer and expert matrix multiplies. These counts describe placement. Use the GPU time series and rates.csv to judge speed.
 * `hot=off` leaves standard cache placement in place. `cpu_over_capacity` means the whole batch could require more slots than the tier holds. `fits` describes capacity only. Check GPU row nodes and actual lookups. `QSA hot total` counts physical accesses across hot layers including any CPU mirror. Copied bytes are K and V payloads only. Reused bytes estimate transfers avoided relative to refilling those same listed rows. Totals include warmup and previous requests. Use differences between samples. Neither the hit rate nor the skip fraction measures answer accuracy or semantic recall.
-* `MoE LoRA` reports how many routed layers the adapter modifies. These layers keep the original single path to avoid applying a delta twice. Other eligible Qwen4Exp layers can share misses and overlap copies. Check `common_moe_cache_fit` and `moe_cache` for the actual allocation. Zero means there is no expert cache. The requested share applies to misses once the cache fills. `MoE cache total` reports cached lookups, CPU misses and upload payload at normal synchronization points. It excludes uncached large-batch expert traffic and initial population. Small batches can use the cache up to 32 tokens subject to slot and backend limits.
+* `MoE LoRA` reports how many routed layers the adapter modifies.
 
 ### Local validation
 
-Two CPU backends on an Apple M4 simulated device placement. With synthetic Qwen4Exp weights and Q4_0 KV, the 32768-token prompt and 256 generated steps in the V5 test below reproduced the same logits. The last query selected 2048 of 33024 logical rows. Across hot layers 193998 hits and 338354 misses produced 97445952 copied bytes, matching independent backend transfer counts. Changing the adapter on a second two-layer fixture from attention only to one routed layer to both routed layers blocked splitting on 0, 1 and 2 layers respectively. All logits matched V5. At a two-slot expert budget, CPU share 0.4 and an attention-only adapter, the expert cache counted 452.25 MiB of uploads with the old rule and 195.75 MiB with the new rule. These tests do not measure CUDA throughput or the real adapter.
+Historical V6 tests with the old cache. Two CPU backends on an Apple M4 simulated device placement. With synthetic Qwen4Exp weights and Q4_0 KV, the 32768-token prompt and 256 generated steps in the V5 test below reproduced the same logits. The last query selected 2048 of 33024 logical rows. Across hot layers 193998 hits and 338354 misses produced 97445952 copied bytes, matching independent backend transfer counts. Changing the adapter on a second two-layer fixture from attention only to one routed layer to both routed layers blocked splitting on 0, 1 and 2 layers respectively. All logits matched V5. At a two-slot expert budget, CPU share 0.4 and an attention-only adapter, the expert cache counted 452.25 MiB of uploads with the old rule and 195.75 MiB with the new rule. These tests do not measure CUDA throughput or the real adapter.
 
 ## Check the CPU without model weights
 
@@ -129,7 +229,7 @@ $model = 'D:/models/Qwen4-35B-A3B.gguf'
 cmake "-DMODEL=$model" -P omen4/check.cmake
 ```
 
-This builds llama.cpp in Release mode, checks 16 CPU indexer cases and 4 CUDA attention cases, and estimates host and GPU allocations at 1,048,576 tokens for each profile. It measures 128 tokens of single-sequence decode after a synthetic 4,096-token prompt. Reports stay under build-omen4-results. The last line suggests a local server command with one slot and no extra prompt cache or checkpoints.
+This builds llama.cpp in Release mode, checks 16 CPU indexer cases and 4 CUDA attention cases, and estimates host and GPU allocations at 1,048,576 tokens for each profile. It measures 128 tokens of single-sequence decode after a synthetic 40,000-token prompt. Reports stay under build-omen4-results. The last line suggests a local server command with one slot and no extra prompt cache or checkpoints.
 
 | GPU layers | Placement to test |
 | --- | --- |
@@ -137,7 +237,7 @@ This builds llama.cpp in Release mode, checks 16 CPU indexer cases and 4 CUDA at
 | 1 | Output layer on GPU |
 | 5 | Output and final layers on GPU with routed expert weights of the first 40 layers on CPU |
 
-By default each run uses Q4_0 for K and V, flash attention, batch size 128 and microbatch size 32. The script skips a benchmark if the projection for that depth exceeds 27 GiB host or 3 GiB device memory. These are planning margins. Check free memory and paging separately. A short-context winner can run out of memory or lose speed at a longer depth. The model, context and compute columns in the estimate files are in MiB. Check the host and CUDA0 rows separately.
+By default each run uses Q4_0 for K and V, flash attention, batch size 128 and microbatch size 32. The script skips a benchmark if the projection for that capacity exceeds 27 GiB host or 3 GiB device memory. These are planning margins. Check free memory and paging separately. A short-context winner can run out of memory or lose speed at a longer depth. The model, context and compute columns in the estimate files are in MiB. Check the host and CUDA0 rows separately.
 
 If the CUDA test fails or the build machine has no CUDA toolkit, run the CPU profile independently.
 
@@ -150,9 +250,9 @@ cmake "-DMODEL=$model" -DCPU_ONLY=ON -P omen4/check.cmake
 This option applies to Qwen4Exp models with QSA. The default uses the GGUF pooling ratio. To try larger summaries, run the following comparisons using the same model, thread count and GPU placement. Use LAYERS=0 and CPU_ONLY=ON on a machine without CUDA.
 
 ```powershell
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=0 -P omen4/check.cmake
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -P omen4/check.cmake
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=128 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=40000 -DBLOCK_SIZE=0 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=40000 -DBLOCK_SIZE=64 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=40000 -DBLOCK_SIZE=128 -P omen4/check.cmake
 ```
 
 QSA already selected blocks dynamically. The new mode replaces the trained pooling granularity with 64 or 128 tokens on every QSA layer. It keeps the original history in the main cache. Completed blocks use an average of the learned index keys followed by RMS normalization and rotary position encoding. Each query ranks the visible summaries. The first and latest complete blocks occupy slots within the budget. The remaining slots go to the highest scores for this query. Each query can also see its own unfinished tail. A skipped block remains eligible on the next query. The backend uses the existing KV row lists where supported and falls back to a mask otherwise. A grouped prompt tile may load a union of several selections.
@@ -182,8 +282,8 @@ The check script prints hot-cache hits, misses, evictions, copied bytes and deco
 For an OMEN 4 with 4 GiB VRAM, compare two capacities at the same depth. For direct binary use set `LLAMA_QSA_HOT_ROWS` before loading the model. Set it to 0 to disable the tier. The Pascal row kernel requires matching Q4_0 or Q8_0 K/V and head size 256. Check the log for the CUDA device name and nonzero decode counts.
 
 ```powershell
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=4096 -P omen4/check.cmake
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=8192 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=40000 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=4096 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=40000 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=8192 -P omen4/check.cmake
 ```
 
 Host tensors store all heads of each cell together, with separate K and V arrays. Device tensors have shape [head width, KV heads, slots]. A circular replacement cursor skips slots needed by the current batch. The capacity check uses the padded row-list bound for the whole graph, so large prompt batches may run on CPU even when the actual selections overlap. An edit or restore invalidates the entire mapping. Each layer uses 4 bytes per context cell and 5 bytes per hot slot for lookup tables. The layers share one host staging area sized to the largest hot K/V pair. Copies finish before the staging area is reused. This limits device storage while adding CPU work, transfers and synchronization. The full host history and per-token index still grow with context length.
@@ -230,13 +330,13 @@ Edit [settings.cmake](settings.cmake) or add overrides before `-P`. Command-line
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| OPTIMIZE | ON | OFF restores native QSA pooling, disables the optional CPU and Pascal paths, uses INDEX_TYPE=same and turns off hot KV, expert caching and speculation. It retains the chosen KV type, placement and batch sizes. |
+| OPTIMIZE | ON | OFF restores native QSA pooling, disables the optional CPU and Pascal paths, uses INDEX_TYPE=same and turns off hot KV and speculation. It retains the chosen KV type, placement and batch sizes. |
 | KV_HOT_ROWS | 0 | Hot K/V slots per assigned QSA layer. Choose a multiple of 256. A positive value defaults LAYERS to 5. |
 | KV_HOT_SPLIT | ON | Split oversized QSA row attention when hot rows are enabled. |
 | KV_HOT_PACK | OFF | Pack fragmented KV uploads on compatible CUDA devices. |
 | QSA_LOG_EVERY | 32 | Microbatches between runtime samples. Set 0 for startup and shutdown only. |
 | COMPACT_ROWS | ON | Reduce padding for grouped prompt row lists on Qwen4Exp. |
-| MOE_LORA_SPLIT | ON | Permit expert splitting on Qwen4Exp layers whose routed projections have no LoRA. |
+| GPU_PINNED_MIB | unset | CUDA host pool in MiB per model. Use 0 to disable it. |
 | BLOCK_SIZE | 0 | Native QSA pools at 0. Choose 64 or 128 for block retrieval. |
 | TOP_BLOCKS | 0 | Complete block budget, including the first and latest blocks. Zero derives it from the model. |
 | QSA_DECODE | ON | Fuse single-query CPU indexer gathers. |
@@ -245,10 +345,9 @@ Edit [settings.cmake](settings.cmake) or add overrides before `-P`. Command-line
 | PASCAL_ROWS | ON | Enable the experimental row-list CUDA kernel on sm_61. OFF skips the CUDA row-list check. |
 | KV_TYPE | q4_0 | K and V precision, one of q4_0, q8_0 or f16. |
 | INDEX_TYPE | same | Follow K precision, or choose q4_0, q8_0 or f16 for the Qwen4 raw and pooled indexer keys. |
+| CTX, DEPTH | 1048576, 40000 | Reserved context and synthetic input token count for each model run. |
 | BATCH, UBATCH | 128, 32 | Logical and physical batch sizes. Keep UBATCH at most BATCH. |
 | CPU_MOE_LAYERS | 40 | Number of initial layers whose routed experts stay in RAM when LAYERS exceeds 1. |
-| MOE_CACHE_MIB | 0 | GPU cache budget for CPU experts in GPU-assigned layers. Zero disables it. A positive value defaults LAYERS to 5. |
-| MOE_CPU_SHARE | 0 | Fraction of misses for the CPU to compute after the expert cache fills, from 0 to 1. |
 | SPEC_TYPE | none | Server only. Choose ngram-simple for repetitive text or draft-mtp with compatible MTP weights. |
 | DRAFT_TOKENS | 3 | Draft length for the selected server strategy. Keep it below UBATCH. |
 
@@ -258,12 +357,12 @@ Start with the same placement and prompt depth. Change one option at a time.
 cmake "-DMODEL=$model" -DLAYERS=5 -DOPTIMIZE=OFF -P omen4/check.cmake
 cmake "-DMODEL=$model" -DLAYERS=5 -P omen4/check.cmake
 cmake "-DMODEL=$model" -DLAYERS=5 -DQSA_DECODE=OFF -P omen4/check.cmake
-cmake "-DMODEL=$model" -DLAYERS=5 -DMOE_CACHE_MIB=256 -DMOE_CPU_SHARE=0.5 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DGPU_PINNED_MIB=16384 -P omen4/check.cmake
 cmake "-DMODEL=$model" -DLAYERS=5 -DKV_TYPE=q8_0 -DINDEX_TYPE=q4_0 -P omen4/check.cmake
 cmake "-DMODEL=$model" -DLAYERS=5 -DSPEC_TYPE=ngram-simple -DDRAFT_TOKENS=3 -P omen4/check.cmake
 ```
 
-The 256 MiB cache and 0.5 CPU share are test values. The cache requires GPU transformer blocks with CPU-resident experts. Memory estimation, llama-bench and the generated server command use the same expert cache arguments. Benchmark JSON records moe_cache_mib and moe_cache_cpu_share. The fastest placement is selected using ordinary decode. Speculative decoding and its additional memory are excluded from these estimates and timings. Measure it on real prompts with the generated server command. Check available VRAM again before enabling MTP. Lower index precision may affect retrieval. Start a fresh context when changing cache types.
+Benchmark JSON reports zero for both legacy expert cache settings on Qwen4Exp. The fastest placement is selected using ordinary decode. Speculative decoding and its additional memory are excluded from these estimates and timings. Measure it on real prompts with the generated server command. Check available VRAM again before enabling MTP. Lower index precision may affect retrieval. Start a fresh context when changing cache types.
 
 For direct binary use, set GGML_CPU_QSA_DECODE, GGML_CPU_QSA_BATCH, LLAMA_QSA_POOL_FAST and GGML_CUDA_QSA_PASCAL to 0 or 1. LLAMA_QSA_INDEX_TYPE accepts the INDEX_TYPE values. The global GGML_CPU_DISABLE_FUSION=1 takes precedence. OPTIMIZE=OFF controls the listed features and retains general improvements such as skipping unused prompt copies. Use the original archive for a stock comparison.
 
@@ -275,14 +374,13 @@ The CPU workflow generated commands for all three speculation modes. GPU expert 
 
 ## Measure long-context generation
 
-Choose a GPU layer count that fits at 1M and compare it at a larger depth. The following example uses 5. Set THREADS to the number of physical cores if detection fails. Close memory-intensive programs and connect AC power. Stop if Windows starts paging heavily. Prefilling one million tokens can take many hours on this laptop.
+Choose a GPU layer count that fits at 1M and test the same input length on each run. The following example uses 5. Set THREADS to the number of physical cores if detection fails. Close memory-intensive programs and connect AC power. Stop if Windows starts paging heavily. Prefilling one million tokens can take many hours on this laptop.
 
 ```powershell
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -P omen4/check.cmake
-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=1048448 -P omen4/check.cmake
+cmake "-DMODEL=$model" -DLAYERS=5 -DCTX=1048576 -DDEPTH=40000 -P omen4/check.cmake
 ```
 
-The final command uses 1,048,448 prompt tokens plus 128 decode tokens. Confirm n_depth, n_gen and avg_ts in the JSON. Each process uses one repetition to avoid an extra copy of the full prompt state. Repeat independently to check sustained generation at 20 tokens/s or more. This measurement excludes prefill. Check the GGUF context metadata and retrieval accuracy on your own long documents before relying on Q4_0 at this depth. Synthetic throughput does not measure answer quality.
+The command uses 40,000 prompt tokens plus 128 decode tokens. Confirm n_depth, n_gen and avg_ts in the JSON. Each process uses one repetition to avoid an extra copy of the full prompt state. Repeat independently to check sustained generation at 20 tokens/s or more. This measurement excludes prefill. Check the GGUF context metadata and retrieval accuracy on your own long documents before relying on Q4_0 at this depth. Synthetic throughput does not measure answer quality.
 
 ## Compare the paths
 

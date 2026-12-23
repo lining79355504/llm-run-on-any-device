@@ -15,6 +15,8 @@ public:
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
     virtual bool layout_only() const { return false; }
+    enum class tensor_mode { deferred, direct, metadata, expose };
+    virtual tensor_mode mode() const { return tensor_mode::deferred; }
 
     // bytes written so far
     virtual size_t n_bytes() = 0;
@@ -29,6 +31,7 @@ public:
 
     virtual void read(void * dst, size_t size) = 0;
     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
+    virtual bool direct() const { return false; }
 
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}

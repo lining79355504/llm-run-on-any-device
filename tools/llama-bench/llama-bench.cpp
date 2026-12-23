@@ -26,6 +26,7 @@
 #include "fit.h"
 #include "ggml.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 #include "log.h"
 
 #ifdef _WIN32
@@ -378,6 +379,7 @@ struct cmd_params {
     output_formats                   output_format_stderr;
     size_t                           moe_cache_mib = 0;
     float                            moe_cache_cpu_share = 0.0f;
+    uint32_t                         ctx_size = 0;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -464,6 +466,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -n, --n-gen <n>                                   (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
     printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
     printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
+    printf("  -c, --ctx-size <n>                          reserve context independently of input length (default: auto)\n");
     printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
@@ -473,8 +476,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
     printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
-    printf("  --moe-cache-mib <n>                              GPU cache for CPU experts in MiB (default: 0)\n");
-    printf("  --moe-cache-cpu-share <0...1>                    CPU share of cache misses (default: 0)\n");
+    printf("  --moe-cache-mib <n>                              GPU cache for CPU experts in MiB (ignored for Qwen4Exp, default: 0)\n");
+    printf("  --moe-cache-cpu-share <0...1>                    CPU share of cache misses (ignored for Qwen4Exp, default: 0)\n");
     printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
     printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
@@ -593,6 +596,18 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.n_depth.insert(params.n_depth.end(), p.begin(), p.end());
+            } else if (arg == "-c" || arg == "--ctx-size") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                size_t end;
+                const int size = std::stoi(argv[i], &end);
+                if (size < 1 || end != std::strlen(argv[i])) {
+                    invalid_param = true;
+                    break;
+                }
+                params.ctx_size = size;
             } else if (arg == "-b" || arg == "--batch-size") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1555,8 +1570,9 @@ struct test {
         repack         = inst.repack;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
-        moe_cache_mib       = inst.moe_cache_mib;
-        moe_cache_cpu_share = inst.moe_cache_cpu_share;
+        const bool cache_supported = llama_model_supports_moe_cache(lmodel);
+        moe_cache_mib       = cache_supported ? inst.moe_cache_mib : 0;
+        moe_cache_cpu_share = cache_supported ? inst.moe_cache_cpu_share : 0.0f;
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
         n_depth        = inst.n_depth;
@@ -2344,6 +2360,15 @@ int llama_bench(int argc, char ** argv) {
         auto mparams = inst.to_llama_mparams();
         auto cparams = inst.to_llama_cparams();
 
+        if (params.ctx_size) {
+            if (params.ctx_size < cparams.n_ctx) {
+                fprintf(stderr, "llama-bench: --ctx-size %u cannot fit %u tokens\n", params.ctx_size, cparams.n_ctx);
+                llama_model_free(lmodel);
+                return 1;
+            }
+            cparams.n_ctx = params.ctx_size;
+        }
+
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
 
@@ -2358,17 +2383,15 @@ int llama_bench(int argc, char ** argv) {
                 prev_inst = nullptr;
             }
 
-            // use default n_gpu_layers and n_ctx so common_fit_params can adjust them
+            // Let common_fit_params choose the number of GPU layers.
             mparams.n_gpu_layers          = llama_model_default_params().n_gpu_layers;
             mparams.tensor_split          = fit_tensor_split.data();
             mparams.tensor_buft_overrides = fit_overrides.data();
-            cparams.n_ctx                 = 0;
 
             std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);
 
             // fit at least the requested minimum context size, not just the tokens the benchmark processes
-            uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
-            cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
+            cparams.n_ctx = std::max(cparams.n_ctx, inst.fit_min_ctx);
 
             common_fit_params({ inst.model }, &mparams, &cparams,
                 fit_tensor_split.data(),
@@ -2393,6 +2416,7 @@ int llama_bench(int argc, char ** argv) {
             prev_inst = &inst;
         }
 
+        llama_model_set_memory_targets(lmodel, { inst.fit_target * 1024 * 1024 }, 0);
         llama_context * ctx = llama_init_from_model(lmodel, cparams);
 
         // a model without memory reads a prompt in one ubatch
@@ -2501,6 +2525,11 @@ int llama_bench(int argc, char ** argv) {
                         llama_free(ctx);
                         llama_model_free(lmodel);
                         exit(1);
+                    }
+
+                    if (params.progress && llama_get_memory(ctx)) {
+                        const llama_pos last = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+                        fprintf(stderr, "llama-bench: prefill complete: input_tokens=%d context=%u\n", last + 1, llama_n_ctx(ctx));
                     }
 
                     // A long prompt can take several GiB. Only keep a copy if another run can use it.

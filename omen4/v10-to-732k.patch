@@ -1,0 +1,1147 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ **暗影精灵 4 · Qwen4 V10**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [无权重回迁测试](tests/test-kv-tier.cpp) · [V10 磁盘读写对照](omen4/kv-io-v10.csv)
+ 
+-本分支支持 Qwen4Exp 的分级 KV、顺序批量写入、Windows 并发读取和可选的只读文件映射。首次使用建议先走中文指南里的本机配置，再用同一段长文本对照测试。GTX 1050 Ti 的实际吞吐量仍需实机验证。
++本分支支持 Qwen4Exp 的分级 KV、顺序批量写入、Windows 并发读取和可选的只读文件映射。模型长测默认预留 1,048,576 个位置，每轮预填 732,768 个合成 token。启动日志中的 `QSA index` 显示索引层数与内存用量。GTX 1050 Ti 的实际吞吐量仍需实机验证。
+ 
+ ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+ 
+diff --git a/omen4/README.md b/omen4/README.md
+--- a/omen4/README.md
++++ b/omen4/README.md
+@@ -1,6 +1,32 @@
+ # Qwen4-35B-A3B on an OMEN 4
+ 
+ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
++
++## 1M context and 732,768 input tokens
++
++Use the latest source ZIP or apply [v10-to-732k.patch](v10-to-732k.patch) to V10. Rebuild llama-completion, llama-bench, llama-server and their libraries together. For a single run with a LoRA, set the two paths as in the Windows guide and run the following command.
++
++```powershell
++cmake "-DMODEL=$model" "-DLORA=$lora" -DCTX=1048576 -DDEPTH=732768 -DPROFILES=tier_v10 -P omen4/compare.cmake
++```
++
++Each profile starts a separate process. The default profile is tier_v10. At a steady 30 tokens/s each prefill alone takes about 6 hours and 47 minutes. The script tokenizes a seed of 260 records and uses `LLAMA_OMEN_PROMPT_TOKENS` in the child process to repeat or truncate the token sequence to exactly `DEPTH`, including a single initial BOS when applicable. `RECORDS` sets the seed size. Use `-DDEPTH=0` for the original record length. A custom `-DPROMPT=...` file always retains its natural length. Synthetic inputs can inflate cache hit rates. Use real documents to test recall.
++
++Check `Synthetic prefill complete` and `prompt eval time` in the log. Both must match the target before the script records a successful synthetic run in rates.csv. The first generated token is sampled from the final prompt logits, so 64 generated tokens normally give 63 timed decode steps. `check.cmake` uses llama-bench with `-c 1048576 -d 732768 -p 0 -n 128 -r 1` and verifies the last sequence position after prefill. The index-only operator check uses its own dimensions.
++
++For one stream, 10 QSA layers and 128-wide index keys, the cache stores one raw key and one pooled slot per position. The Q4_0 row is 256 elements, or 144 bytes. Each layer shares its index key across query heads. The tensor size in bytes is `layers * streams * cells * row_bytes`. The start-up log reports the actual dimensions under `QSA index`. The comparison includes these fields in cache.csv.
++
++| Index type | Bytes per layer per position | Rows for 732,768 positions (MiB) | Reserved tensor at 1,048,576 (MiB) | Tensor plus fixed cell arrays (MiB) |
++| --- | ---: | ---: | ---: | ---: |
++| Q4_0 | 144 | 1006.30 | 1440 | 1492 |
++| Q8_0 | 272 | 1900.80 | 2720 | 2772 |
++| F16 | 512 | 3577.97 | 5120 | 5172 |
++
++`tensor_mib` covers the full capacity even after a shorter prefill. A pool size of four gives 183,192 complete summaries at the test depth. Their Q4_0 storage across 10 layers accounts for 125.79 MiB within this allocation. Increasing the pool size reduces the number of scores while the row allocation stays the same. The shared arrays in `cell_arrays_mib` hold positions, shifts, cell extensions and sequence masks. They use 52 MiB at 1M in this build. Dynamic trees, pool layouts, compute buffers, K/V, hot rows, weights and any separate draft context are additional costs. In tiered mode the index stays in host memory outside the disk cache cap. Check `mode=estimate` versus `mode=allocated` and measure process residency separately.
++
++A 40-layer synthetic shape with 10 QSA layers verified the estimates without allocating the weight or KV tensors. The [input length checks](qsa-732768.csv) used a separate 2.84M-parameter synthetic Qwen4Exp MoE fixture with one QSA layer on an Apple M4 CPU. The comparison used a synthetic attention LoRA. These tests cover input counts and index dimensions. They cannot predict the 35B model's speed on Pascal.
++
++The first decode step sees 732,769 tokens including the first generated token. Only the CPU mirror run used active hot slots. Its capacity of 17,408 rows covers eight selections of 2,048 rows plus 127 tail positions each, rounded up to a multiple of 256. For these length checks the tiered runs set RAM and VRAM reserves to zero. No SSD reads occurred. Use the Windows guide's reserves for normal service. In the native four-token run the first decode query selected 512 of 183,192 blocks plus one tail position, or 2,049 rows. The 99.72% skip figure describes logical selection only. It does not measure speedup or retrieval accuracy.
+ 
+ ## V10 - Batched QSA disk access
+ 
+@@ -53,10 +79,10 @@
+ cmake --build build-cuda --config Release --parallel 3 --target llama-server llama-completion
+ $model = '../Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+ $lora = '../Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf'
+-cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_off;tier_v6;tier;tier_pack" -DKV_HOT_ROWS=16640 -DBATCH=128 -DUBATCH=32 -DRECORDS=2600 -DQSA_LOG_EVERY=1 -P omen4/compare.cmake
+-```
+-
+-Use a prompt longer than the requested hot capacity to exercise replacement. The example writes 2600 records, and the actual token count depends on the tokenizer. For a quick startup check use the default 260 records. The comparison explicitly sets the split and pack flags per profile and uses 16640 rows when KV_HOT_ROWS is zero for tier trials. Ordinary server launches keep the tier off at zero. All four tier profiles use the same BATCH and UBATCH. Check `rates.csv` for speed and `cache.csv` for the number of sampled microbatches, sampled capacity fallbacks and the last available cumulative counters. Empty fields indicate missing samples. Warmup may be included. Repeat with a lower log frequency to check logging overhead.
++cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_off;tier_v6;tier;tier_pack" -DKV_HOT_ROWS=16640 -DBATCH=128 -DUBATCH=32 -DCTX=1048576 -DDEPTH=732768 -DQSA_LOG_EVERY=32 -P omen4/compare.cmake
++```
++
++Use a prompt longer than the requested hot capacity to exercise replacement. Each selected profile prefills 732,768 tokens. Use an explicit smaller DEPTH for a quick startup check. The comparison explicitly sets the split and pack flags per profile and uses 16640 rows when KV_HOT_ROWS is zero for tier trials. Ordinary server launches keep the tier off at zero. All four tier profiles use the same BATCH and UBATCH. Check `rates.csv` for speed and `cache.csv` for the number of sampled microbatches, sampled capacity fallbacks and the last available cumulative counters. Empty fields indicate missing samples. Warmup may be included. Repeat with a lower log frequency to check logging overhead.
+ 
+ For a direct server trial use the same model and adapter paths from the build example. This example binds to loopback. Set `LLAMA_QSA_HOT_PACK` to 1 separately for the experimental CUDA path. Set `LLAMA_QSA_HOT_ROWS` to 0 to return to normal placement.
+ 
+@@ -69,7 +95,7 @@
+ $env:LLAMA_QSA_HOT_ROWS = '16640'
+ $env:LLAMA_QSA_HOT_SPLIT = '1'
+ $env:LLAMA_QSA_HOT_PACK = '0'
+-& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 510000 -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-v7.log
++& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 1048576 -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-v7.log
+ ```
+ 
+ ### How the tier works
+@@ -100,7 +126,7 @@
+ | Profile | Difference from current |
+ | --- | --- |
+ | previous | V5 behavior for grouped lists and LoRA splitting in this build. Runtime logging stays on. |
+-| current | 510000 context, 99 GPU layers requested, routed weights on CPU, automatic expert cache, CPU share 0.4, native pooling, hot rows off. |
++| current | 1048576 context, 99 GPU layers requested, routed weights on CPU, automatic expert cache, CPU share 0.4, native pooling, hot rows off. |
+ | share0 | Set CPU share to zero. |
+ | short | Reserve 32768 cells for the same prompt. |
+ | split_off, compact_off | Turn off just the LoRA optimization or grouped list optimization. |
+@@ -112,7 +138,7 @@
+ | tier | Same hot capacity with attention splitting on. |
+ | tier_pack | Same split path with experimental packed CUDA uploads. |
+ 
+-The first four profiles run by default. For a second pass choose specific profiles, for example `cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;ub128;tier;cache_off" -P omen4/compare.cmake`. Use `-DCTX=32768` for shorter-context trials. To fix a smaller GPU layer request use `-DLAYERS=5`. For a baseline from an older source tree, run its compatible llama-completion using `-DBIN_DIR=...` with the same input and flags.
++The default profile is tier_v10. For a second pass choose specific profiles, for example `cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;ub128;tier;cache_off" -P omen4/compare.cmake`. Use `-DCTX=32768 -DDEPTH=8192` for shorter-context trials, including the short profile. To fix a smaller GPU layer request use `-DLAYERS=5`. For a baseline from an older source tree, run its compatible llama-completion using `-DBIN_DIR=...` and an identical custom prompt file. Older binaries lack synthetic seed expansion.
+ 
+ ### Run the server
+ 
+@@ -126,7 +152,7 @@
+ $env:LLAMA_QSA_BLOCK_SIZE = '0'
+ $env:LLAMA_QSA_TOP_BLOCKS = '0'
+ $env:LLAMA_QSA_HOT_ROWS = '0'
+-& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -cmoe --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 510000 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-server.log
++& './build-cuda/bin/Release/llama-server.exe' -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on -ngl 99 -cmoe --moe-cache-fit --moe-cache-cpu-share 0.4 -t 4 -c 1048576 -np 1 --host 127.0.0.1 --port 11435 --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 | Tee-Object -FilePath omen-server.log
+ ```
+ 
+ Use `nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,clocks.sm,temperature.gpu --format=csv -l 1` in a second terminal. On Windows look at the CUDA or Compute engine and shared GPU memory. Check system RAM, disk activity and hard page faults. Loading 3 GiB of buffers alone says little about time spent computing. If the model is spilling into shared GPU memory or the OS is paging, test the short profile and fewer GPU layers before raising the expert cache budget.
+@@ -165,7 +191,7 @@
+ cmake "-DMODEL=$model" -P omen4/check.cmake
+ ```
+ 
+-This builds llama.cpp in Release mode, checks 16 CPU indexer cases and 4 CUDA attention cases, and estimates host and GPU allocations at 1,048,576 tokens for each profile. It measures 128 tokens of single-sequence decode after a synthetic 4,096-token prompt. Reports stay under build-omen4-results. The last line suggests a local server command with one slot and no extra prompt cache or checkpoints.
++This builds llama.cpp in Release mode, checks 16 CPU indexer cases and 4 CUDA attention cases, and estimates host and GPU allocations at 1,048,576 tokens for each profile. It measures 128 tokens of single-sequence decode after a synthetic 732,768-token prompt. Reports stay under build-omen4-results. The last line suggests a local server command with one slot and no extra prompt cache or checkpoints.
+ 
+ | GPU layers | Placement to test |
+ | --- | --- |
+@@ -173,7 +199,7 @@
+ | 1 | Output layer on GPU |
+ | 5 | Output and final layers on GPU with routed expert weights of the first 40 layers on CPU |
+ 
+-By default each run uses Q4_0 for K and V, flash attention, batch size 128 and microbatch size 32. The script skips a benchmark if the projection for that depth exceeds 27 GiB host or 3 GiB device memory. These are planning margins. Check free memory and paging separately. A short-context winner can run out of memory or lose speed at a longer depth. The model, context and compute columns in the estimate files are in MiB. Check the host and CUDA0 rows separately.
++By default each run uses Q4_0 for K and V, flash attention, batch size 128 and microbatch size 32. The script skips a benchmark if the projection for that capacity exceeds 27 GiB host or 3 GiB device memory. These are planning margins. Check free memory and paging separately. A short-context winner can run out of memory or lose speed at a longer depth. The model, context and compute columns in the estimate files are in MiB. Check the host and CUDA0 rows separately.
+ 
+ If the CUDA test fails or the build machine has no CUDA toolkit, run the CPU profile independently.
+ 
+@@ -186,9 +212,9 @@
+ This option applies to Qwen4Exp models with QSA. The default uses the GGUF pooling ratio. To try larger summaries, run the following comparisons using the same model, thread count and GPU placement. Use LAYERS=0 and CPU_ONLY=ON on a machine without CUDA.
+ 
+ ```powershell
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=0 -P omen4/check.cmake
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -P omen4/check.cmake
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=128 -P omen4/check.cmake
++cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=732768 -DBLOCK_SIZE=0 -P omen4/check.cmake
++cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=732768 -DBLOCK_SIZE=64 -P omen4/check.cmake
++cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=732768 -DBLOCK_SIZE=128 -P omen4/check.cmake
+ ```
+ 
+ QSA already selected blocks dynamically. The new mode replaces the trained pooling granularity with 64 or 128 tokens on every QSA layer. It keeps the original history in the main cache. Completed blocks use an average of the learned index keys followed by RMS normalization and rotary position encoding. Each query ranks the visible summaries. The first and latest complete blocks occupy slots within the budget. The remaining slots go to the highest scores for this query. Each query can also see its own unfinished tail. A skipped block remains eligible on the next query. The backend uses the existing KV row lists where supported and falls back to a mask otherwise. A grouped prompt tile may load a union of several selections.
+@@ -218,8 +244,8 @@
+ For an OMEN 4 with 4 GiB VRAM, compare two capacities at the same depth. For direct binary use set `LLAMA_QSA_HOT_ROWS` before loading the model. Set it to 0 to disable the tier. The Pascal row kernel requires matching Q4_0 or Q8_0 K/V and head size 256. Check the log for the CUDA device name and nonzero decode counts.
+ 
+ ```powershell
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=4096 -P omen4/check.cmake
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=8192 -P omen4/check.cmake
++cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=732768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=4096 -P omen4/check.cmake
++cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=732768 -DBLOCK_SIZE=64 -DKV_HOT_ROWS=8192 -P omen4/check.cmake
+ ```
+ 
+ Host tensors store all heads of each cell together, with separate K and V arrays. Device tensors have shape [head width, KV heads, slots]. A circular replacement cursor skips slots needed by the current batch. The capacity check uses the padded row-list bound for the whole graph, so large prompt batches may run on CPU even when the actual selections overlap. An edit or restore invalidates the entire mapping. Each layer uses 4 bytes per context cell and 5 bytes per hot slot for lookup tables. The layers share one host staging area sized to the largest hot K/V pair. Copies finish before the staging area is reused. This limits device storage while adding CPU work, transfers and synchronization. The full host history and per-token index still grow with context length.
+@@ -281,6 +307,7 @@
+ | PASCAL_ROWS | ON | Enable the experimental row-list CUDA kernel on sm_61. OFF skips the CUDA row-list check. |
+ | KV_TYPE | q4_0 | K and V precision, one of q4_0, q8_0 or f16. |
+ | INDEX_TYPE | same | Follow K precision, or choose q4_0, q8_0 or f16 for the Qwen4 raw and pooled indexer keys. |
++| CTX, DEPTH | 1048576, 732768 | Reserved context and synthetic input token count for each model run. |
+ | BATCH, UBATCH | 128, 32 | Logical and physical batch sizes. Keep UBATCH at most BATCH. |
+ | CPU_MOE_LAYERS | 40 | Number of initial layers whose routed experts stay in RAM when LAYERS exceeds 1. |
+ | MOE_CACHE_MIB | 0 | GPU cache budget for CPU experts in GPU-assigned layers. Zero disables it. A positive value defaults LAYERS to 5. |
+@@ -311,14 +338,13 @@
+ 
+ ## Measure long-context generation
+ 
+-Choose a GPU layer count that fits at 1M and compare it at a larger depth. The following example uses 5. Set THREADS to the number of physical cores if detection fails. Close memory-intensive programs and connect AC power. Stop if Windows starts paging heavily. Prefilling one million tokens can take many hours on this laptop.
+-
+-```powershell
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=32768 -P omen4/check.cmake
+-cmake "-DMODEL=$model" -DLAYERS=5 -DDEPTH=1048448 -P omen4/check.cmake
+-```
+-
+-The final command uses 1,048,448 prompt tokens plus 128 decode tokens. Confirm n_depth, n_gen and avg_ts in the JSON. Each process uses one repetition to avoid an extra copy of the full prompt state. Repeat independently to check sustained generation at 20 tokens/s or more. This measurement excludes prefill. Check the GGUF context metadata and retrieval accuracy on your own long documents before relying on Q4_0 at this depth. Synthetic throughput does not measure answer quality.
++Choose a GPU layer count that fits at 1M and test the same input length on each run. The following example uses 5. Set THREADS to the number of physical cores if detection fails. Close memory-intensive programs and connect AC power. Stop if Windows starts paging heavily. Prefilling one million tokens can take many hours on this laptop.
++
++```powershell
++cmake "-DMODEL=$model" -DLAYERS=5 -DCTX=1048576 -DDEPTH=732768 -P omen4/check.cmake
++```
++
++The command uses 732,768 prompt tokens plus 128 decode tokens. Confirm n_depth, n_gen and avg_ts in the JSON. Each process uses one repetition to avoid an extra copy of the full prompt state. Repeat independently to check sustained generation at 20 tokens/s or more. This measurement excludes prefill. Check the GGUF context metadata and retrieval accuracy on your own long documents before relying on Q4_0 at this depth. Synthetic throughput does not measure answer quality.
+ 
+ ## Compare the paths
+ 
+diff --git a/omen4/README.zh-CN.md b/omen4/README.zh-CN.md
+--- a/omen4/README.zh-CN.md
++++ b/omen4/README.zh-CN.md
+@@ -2,13 +2,13 @@
+ 
+ 适用配置为 Windows x64、支持 AVX2 的 CPU、32 GB DDR4 和 GTX 1050 Ti 4 GB。示例使用 Qwen4-35B-A3B IQ4_XS 分片、Repair LoRA、Q4_0 K/V、单路服务。先确认启动日志中出现 `arch=qwen4exp` 和 `row_lists=on`。仅凭模型文件名无法判断它是否带有 QSA。
+ 
+-**先跑通，再比较。** 首次启动用 32,768 上下文，确认模型、LoRA 和 GPU 都正常后再试 510,000。原生 QSA 保留完整历史的候选范围。V10 在四级 KV 缓存上增加顺序批量写入、Windows 并发读取和可选的只读文件映射。内存紧张时，冷页可下沉到临时文件。内存恢复后，后台线程主动回读。显存恢复后，推理线程在扩容时预填热行。目标机器上的 1M 实际输入与 20 token/s 仍待验证。
++**先跑通，再比较。** 首次启动用 32,768 上下文，确认模型、LoRA 和 GPU 都正常后，长测用 1,048,576 上下文和 732,768 个输入 token。原生 QSA 保留完整历史的候选范围。V10 在四级 KV 缓存上增加顺序批量写入、Windows 并发读取和可选的只读文件映射。内存紧张时，冷页可下沉到临时文件。内存恢复后，后台线程主动回读。显存恢复后，推理线程在扩容时预填热行。目标机器上的 1M 实际输入与 20 token/s 仍待验证。
+ 
+ ## 1. 编译和更新
+ 
+ 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
+ 
+-解压 V10 完整源码包，在含有根目录 CMakeLists.txt 的目录打开 PowerShell。完整包包含全部更新。已有 V9 源码时，可将 [v9-to-v10.patch](v9-to-v10.patch) 放进 `omen4`，在根目录执行 `git apply --check omen4/v9-to-v10.patch`，成功后执行 `git apply omen4/v9-to-v10.patch`。从 V7 的 `a761107` 升级时，先用同样的方式依次应用 [v7-to-v8.patch](v7-to-v8.patch) 和 [v8-to-v9.patch](v8-to-v9.patch)。
++解压最新完整源码包，在含有根目录 CMakeLists.txt 的目录打开 PowerShell。完整包包含全部更新。已有 V10 源码时，可先用 `git apply --check omen4/v10-to-732k.patch` 检查[长测补丁](v10-to-732k.patch)，再用 `git apply omen4/v10-to-732k.patch` 应用并重新编译。已有 V9 源码时，可将 [v9-to-v10.patch](v9-to-v10.patch) 放进 `omen4`，在根目录执行 `git apply --check omen4/v9-to-v10.patch`，成功后执行 `git apply omen4/v9-to-v10.patch`。从 V7 的 `a761107` 升级时，先用同样的方式依次应用 [v7-to-v8.patch](v7-to-v8.patch) 和 [v8-to-v9.patch](v8-to-v9.patch)。升级到 V10 后再应用长测补丁。
+ 
+ ```powershell
+ cmake --version
+@@ -79,14 +79,14 @@
+ $result.timings
+ ```
+ 
+-用 Ctrl+C 停止服务。把 `$ctx` 改为 `510000`，重新执行 `& $server` 开头的整条命令。调整环境变量后也要重启。需要局域网访问时可改为 `--host 0.0.0.0`，同时设置访问控制并限制防火墙的来源地址。示例默认只监听本机。
++用 Ctrl+C 停止服务。长测时把 `$ctx` 改为 `1048576`，重新执行 `& $server` 开头的整条命令。调整环境变量后也要重启。需要局域网访问时可改为 `--host 0.0.0.0`，同时设置访问控制并限制防火墙的来源地址。示例默认只监听本机。
+ 
+ ## 3. 启动参数怎么选
+ 
+ | 参数 | 示例 | 含义和调整方法 |
+ | --- | --- | --- |
+ | `-m`、`--lora` | 首分片、Repair LoRA | 加载主模型和适配器。比较缓存配置时使用相同文件。 |
+-| `-c`、`-np` | `510000`、`1` | 上下文容量和并行槽位。实际历史长度看 `last_visible`。提高容量会增加 KV、索引及工作区需求。 |
++| `-c`、`-np` | `1048576`、`1` | 上下文容量和并行槽位。实际历史长度看 `last_visible`。提高容量会增加 KV、索引及工作区需求。 |
+ | `-ctk`、`-ctv`、`-fa` | `q4_0`、`q4_0`、`on` | 分别设置 K、V 精度和 Flash Attention。量化 V 需要开启 FA。模型权重仍为 IQ4_XS。 |
+ | `-ngl`、`-ot` | `99`、`.ffn_.*_exps.=CPU` | 尽量把层放到 GPU，同时将匹配的路由专家权重放在 CPU。实际分配看启动日志。 |
+ | `--moe-cache-fit` | 开启 | 按可用内存和 CPU 情况为没有显式指定的参数选择专家预算、加载模式、批次和线程等。 |
+@@ -129,6 +129,20 @@
+ 
+ **为什么示例用 16,640 行？** 若日志显示 `block=4 budget=2048`，8 个查询的最坏上界为 `8 * (2048 + 3)` 行，向上按 256 对齐后为 16,640。按 10 个 QSA 层、2 个 KV 头、头宽 256、Q4_0 K/V 估算，热槽约占 91.4 MiB。另计权重、索引、工作区、映射表和专家缓存。主存仍随上下文增长。可对照 8,192 或 32,768 行。
+ 
++### 1M 容量下的 QSA 索引
++
++用 `Select-String -Path .\omen-v10.log -Pattern 'QSA index:'` 查看当前模型。按单路、10 个索引层、索引键宽 128 估算，`-ctk q4_0` 配合 `LLAMA_QSA_INDEX_TYPE=same` 时，索引张量和固定数组合计约 **1,492 MiB**。分级模式将它们放在主存，L3 软上限和磁盘下沉策略只管理完整 K/V 页。先看日志中的 `layers`、`head_size`、`type` 和 `cells`，再套用表中的数字。
++
++| 索引类型 | 单层每位置字节 | 732,768 个位置对应的行容量 | 1,048,576 个位置的张量 | 加固定数组后 |
++| --- | ---: | ---: | ---: | ---: |
++| Q4_0 | 144 | 1,006.30 MiB | 1,440 MiB | 1,492 MiB |
++| Q8_0 | 272 | 1,900.80 MiB | 2,720 MiB | 2,772 MiB |
++| F16 | 512 | 3,577.97 MiB | 5,120 MiB | 5,172 MiB |
++
++每个位置存一行 `原始键 | 池化键槽位`，共 256 个元素。每 32 个 Q4_0 元素含缩放系数占 18 字节，一行占 `256 / 32 * 18 = 144` 字节。索引只有一个键头，不随查询头数翻倍。张量字节数为 `layers * streams * cells * row_bytes`。启动时按容量分配，输入 732,768 个 token 仍预留整张 1M 索引。原生块长为 4 时，有 183,192 个完整块，10 层有效摘要约占 125.79 MiB，已包含在张量内。增大块长只减少参与评分的摘要数量，当前布局仍保留每个位置的槽位。
++
++`tensor_mib` 统计索引张量，`cell_arrays_mib` 统计各层共享的位置、位移、扩展信息及序列位图，默认构建单路 1M 共 52 MiB。`mode=estimate` 表示模拟分配，`mode=allocated` 表示已建缓存。动态位置树、池化布局、临时工作区、热槽、权重和独立 MTP 上下文另计。两列之和不能直接当作进程驻留内存。按 10 层、2 个 KV 头、头宽 256 估算，完整 Q4_0 K/V 在 1M 下还有 5,760 MiB 的逻辑容量。
++
+ ### V10 如何读写 SSD
+ 
+ - **写入**。借鉴 Kafka 的批量顺序追加。先选需要下沉的页，再把同一批首次下沉的页按内存地址排序，合成一段连续数据追加到临时文件。整批写成功后才登记页号和释放内存。已存在的脏页覆盖原位置，避免长期对话和回滚让文件无限追加。只读回温后再次淘汰可复用原磁盘副本。
+@@ -167,14 +181,14 @@
+ 
+ ## 5. 用同一模型和 LoRA 做对照
+ 
+-停止现有服务，在保留 `$model` 和 `$lora` 的窗口运行 [compare.cmake](compare.cmake)。脚本依次启动 `llama-completion`，固定采样种子、模型、LoRA、K/V 精度和文本。先用短输入检查流程，再用超过热槽数的提示观察替换。
++停止现有服务，在保留 `$model` 和 `$lora` 的窗口运行 [compare.cmake](compare.cmake)。脚本依次启动 `llama-completion`，固定采样种子、模型、LoRA、K/V 精度和文本。每个配置都在新进程中实际预填 732,768 个合成 token，再生成 64 个 token。按 30 token/s 匀速估算，一轮预填约 6 小时 47 分钟。长上下文下速度可能继续变化。默认只测一轮 `tier_v10`。
+ 
+ ```powershell
+ cmake "-DMODEL=$model" "-DLORA=$lora" `
+-  "-DPROFILES=tier_v9;tier_v10;tier_v10_mmap;tier_v10_pack" "-DKV_DISK_PATH=$env:LLAMA_KV_DISK_PATH" `
++  -DPROFILES=tier_v10 "-DKV_DISK_PATH=$env:LLAMA_KV_DISK_PATH" `
+   -DKV_DISK_BATCH_KIB=256 -DKV_DISK_QUEUE_DEPTH=4 -DKV_DISK_CACHE_MIB=0 `
+-  -DCTX=510000 -DLAYERS=99 -DTHREADS=4 -DBATCH=128 -DUBATCH=32 `
+-  -DKV_HOT_ROWS=16640 -DRECORDS=2600 -DGENERATE=64 -DQSA_LOG_EVERY=1 `
++  -DCTX=1048576 -DDEPTH=732768 -DLAYERS=99 -DTHREADS=4 -DBATCH=128 -DUBATCH=32 `
++  -DKV_HOT_ROWS=16640 -DGENERATE=64 -DQSA_LOG_EVERY=32 `
+   -P omen4/compare.cmake
+ ```
+ 
+@@ -193,9 +207,12 @@
+ 
+ 日常建议 `KV_DISK_CACHE_MIB=0`。若 `read_pages=0`，本次没有测到前台缺页。只为验证磁盘路径，可在同一条对照命令中指定 `-DKV_DISK_CACHE_MIB=32 -DKV_PINNED_MIB=0 -DKV_PREFETCH_MIB_S=0`，先隔离文件读写，再恢复自动内存预算和锁页缓存测试整机速度。对照脚本按配置名称覆盖映射和打包开关。测速前暂停正在运行的服务，反向再跑一轮，避免把系统缓存或温度变化误认为优化收益。
+ 
+-脚本默认生成 260 条记录。`RECORDS` 表示记录条数，实际 token 数看 `rates.csv`。也可传 `"-DPROMPT=D:/docs/sample.txt"` 使用自己的长文本。`GENERATE` 默认 64，至少 3。`BIN_DIR` 可指定其他编译目录。对照脚本强制使用原生池化，按配置名切换分段和打包。热缓存测试在 `KV_HOT_ROWS=0` 时采用 16,640 行。若需对比原始参数、CPU 未命中占比和短上下文，可指定 `"-DPROFILES=current;share0;short"`。默认 `previous;current;share0;short` 中 `previous` 关闭紧凑列表和 LoRA 拆分。
+-
+-结果在 `build-omen4-results/compare-*/`。`rates.csv` 记录预填充和解码速度，`cache.csv` 记录样本数、容量回退样本数和最后一次采到的累计计数。空字段表示没有对应样本。重复测试时交换顺序，记录实际专家缓存大小、GPU 温度和频率。详细日志也有开销，最终测速可调到 `-DQSA_LOG_EVERY=32`。
++- `CTX` 是容量，`DEPTH` 是实际合成输入数，含模型自动添加的起始 token。`RECORDS` 默认 260，仅决定种子文本的记录数。程序将种子分词后按 token 循环补齐或截取，起始 token 仅保留一次。重复文本适合验证长度和内存，缓存命中率可能偏高。用 `"-DPROMPT=D:/docs/sample.txt"` 回放真实文件时保留原始长度。显式指定 `-DDEPTH=0` 可按原始记录数测试。
++- `GENERATE` 默认 64，至少 3。预填阶段给出首个生成 token 的 logits，默认解码计时有 63 次。旧的 `-c 510000` 和 `short` 配置都放不下默认输入。小容量排查可显式用 `-DCTX=32768 -DDEPTH=8192`。不要将该结果作为 732,768 输入的测试成绩。
++- 可用 `"-DPROFILES=tier_v9;tier_v10;tier_v10_mmap;tier_v10_pack"` 跑四轮。默认 `BLOCK_SIZE=0` 使用原生池化。`-DBLOCK_SIZE=128` 会改变检索粒度，需另行验证召回。`INDEX_TYPE` 默认 `same`，可改为 `q4_0`、`q8_0` 或 `f16`。`BIN_DIR` 可指定其他编译目录。热缓存测试在 `KV_HOT_ROWS=0` 时采用 16,640 行。
++- 结果在 `build-omen4-results/compare-*/`。默认合成测试同时检查 `Synthetic prefill complete` 和 `prompt eval time`。实际输入数不符时，该轮不会写入成功记录。核对 `rates.csv` 的 `prompt_tokens` 及 `cache.csv` 的 `index_layers`、`index_tensor_mib`、`index_cell_arrays_mib`。缓存计数来自最近一次采样。空字段表示缺少样本。
++- [本地长度验证](qsa-732768.csv) 使用 Apple M4 的 CPU、合成 Qwen4Exp MoE 小模型，单层索引宽 128。对照脚本加载合成注意力 LoRA，自动检查脚本不加载 LoRA。10 层内存表另用 40 层的合成模型做了模拟分配核对。未使用真实 35B 权重或 GTX 1050 Ti，不能据此推算目标机速度和文档召回率。
++- 记录中的 `prefill_tokens` 是模型已处理的输入数。`first_decode_visible=732769` 包含第一个生成 token。表中 `active_hot_rows=17408` 的一轮使用 CPU 镜像，块长 128 时按 `8 * (2048 + 127)` 向上对齐。其余轮次没有启用热槽。分层测试将两项预留设为 0 以隔离输入长度检查，未触发 SSD 读取。日常服务仍建议保留第 2 节的内存和显存预留。原生 4-token 块在首步解码中选择了 183,192 个块中的 512 个，加上尾部 1 个位置，共 2,049 行。日志中的 99.72% 是相对可见历史的逻辑跳过比例，不能直接换算为速度提升或召回率。
+ 
+ ### 可重复的分层检查
+ 
+@@ -235,10 +252,10 @@
+ cmake -DINDEX_ONLY=ON -P omen4/check.cmake
+ cmake "-DMODEL=$model" -DBIN_DIR=build-cuda/bin/Release -DLAYERS=5 `
+   -DKV_HOT_ROWS=16640 -DKV_HOT_SPLIT=ON -DKV_HOT_PACK=OFF `
+-  -DDEPTH=32768 -DTHREADS=4 -P omen4/check.cmake
+-```
+-
+-第一条无需模型，检查 CPU 索引。第二条做算子检查、内存估算和模型解码测试。它会在结果目录写入 `settings.txt`，成功时还会生成 `server.ps1`。该脚本按 `DEPTH + 128` 设置服务上下文，未加载 Repair LoRA。带 LoRA 的正式服务请用第 2 节命令。
++  -DCTX=1048576 -DDEPTH=732768 -DTHREADS=4 -P omen4/check.cmake
++```
++
++第一条无需模型，检查 CPU 索引。第二条做算子检查、内存估算和模型解码测试。它会在结果目录写入 `settings.txt`，成功时还会生成 `server.ps1`。该脚本用 `-c 1048576 -d 732768 -p 0 -n 128 -r 1` 实际预填后测解码，检查序列末尾位置和 JSON 中的 `n_depth`。服务上下文也取 `CTX`，未加载 Repair LoRA。带 LoRA 的正式服务请用第 2 节命令。
+ 
+ | 脚本设置 | 作用 |
+ | --- | --- |
+@@ -246,7 +263,7 @@
+ | `CPU_ONLY=ON`、`INDEX_ONLY=ON` | 前者用 CPU 测模型，后者只测索引。CPU 镜像不能测出 PCIe 或 CUDA 性能。 |
+ | `KV_TYPE`、`BATCH`、`UBATCH`、`THREADS` | 默认 `q4_0`、128、32 和按主机核数选择的线程数。 |
+ | `LAYERS`、`CPU_MOE_LAYERS` | 指定要比较的 GPU 层数，以及前多少层路由专家保留在 CPU。后者默认 40。多组可用 `"-DLAYERS=0;1;5"`。 |
+-| `DEPTH` | 合成提示长度，默认 4,096，最多 1,048,448。随后解码 128 个 token。单独的 1M 内存估算不等于完成 1M 输入。 |
++| `CTX`、`DEPTH` | 默认容量 1,048,576，预填 732,768 个合成 token，随后解码 128 个。只测索引时使用独立的 1M 规模算子测试。 |
+ | `MOE_CACHE_MIB`、`MOE_CPU_SHARE` | 检查脚本默认均为 0。开启时可用 `-DMOE_CACHE_MIB=256 -DMOE_CPU_SHARE=0.4`，需有 GPU 层和 CPU 专家。 |
+ | `SPEC_TYPE`、`DRAFT_TOKENS` | 仅影响生成的服务命令。默认 `none` 和 3，可选 `draft-mtp` 或 `ngram-simple`。草稿长度需小于 `UBATCH`。 |
+ 
+diff --git a/omen4/settings.cmake b/omen4/settings.cmake
+--- a/omen4/settings.cmake
++++ b/omen4/settings.cmake
+@@ -48,6 +48,9 @@
+ omen_default(QSA_LOG_EVERY  32)
+ omen_default(COMPACT_ROWS   ON)
+ omen_default(MOE_LORA_SPLIT ON)
++# Input tokens and context capacity for model benchmarks.
++omen_default(DEPTH          732768)
++omen_default(CTX            1048576)
+ omen_default(BATCH          128)
+ omen_default(UBATCH         32)
+ omen_default(CPU_MOE_LAYERS 40)
+diff --git a/omen4/check.cmake b/omen4/check.cmake
+--- a/omen4/check.cmake
++++ b/omen4/check.cmake
+@@ -130,11 +130,15 @@
+ else()
+     get_filename_component(model "${MODEL}" ABSOLUTE)
+ endif()
+-if(NOT DEFINED DEPTH)
+-    set(DEPTH 4096)
+-endif()
+ if(NOT DEPTH MATCHES "^(0|[1-9][0-9]*)$" OR DEPTH GREATER 1048448)
+     message(FATAL_ERROR "DEPTH must be between 0 and 1048448.")
++endif()
++if(NOT CTX MATCHES "^[1-9][0-9]*$" OR CTX GREATER 1048576)
++    message(FATAL_ERROR "Choose 0 < CTX <= 1048576.")
++endif()
++math(EXPR required "${DEPTH} + 128")
++if(NOT INDEX_ONLY AND required GREATER CTX)
++    message(FATAL_ERROR "CTX=${CTX} cannot hold DEPTH=${DEPTH} plus 128 generated tokens.")
+ endif()
+ if(NOT DEFINED THREADS)
+     cmake_host_system_information(RESULT THREADS QUERY NUMBER_OF_PHYSICAL_CORES)
+@@ -173,7 +177,7 @@
+ file(MAKE_DIRECTORY "${results}")
+ message(STATUS "Local reports in ${results}")
+ set(config "")
+-foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS DEPTH)
++foreach(key IN ITEMS OPTIMIZE QSA_DECODE QSA_BATCH POOL_FAST PASCAL_ROWS KV_TYPE INDEX_TYPE BLOCK_SIZE TOP_BLOCKS KV_HOT_ROWS KV_HOT_SPLIT KV_HOT_PACK KV_DISK_ENABLE KV_DISK_PATH KV_DISK_RAM_RESERVE_MIB KV_DISK_VRAM_RESERVE_MIB KV_DISK_CACHE_MIB KV_DISK_BATCH_KIB KV_DISK_QUEUE_DEPTH KV_DISK_MMAP KV_PREFETCH_MIB_S KV_PINNED_MIB KV_MOE_GUARD_MIB QSA_LOG_EVERY COMPACT_ROWS MOE_LORA_SPLIT BATCH UBATCH THREADS CPU_MOE_LAYERS MOE_CACHE_MIB MOE_CPU_SHARE SPEC_TYPE DRAFT_TOKENS CTX DEPTH)
+     string(APPEND config "${key}=${${key}}\n")
+ endforeach()
+ file(WRITE "${results}/settings.txt" "${config}")
+@@ -224,7 +228,7 @@
+         set(LAYERS 0 1 5)
+     endif()
+ endif()
+-math(EXPR ctx "${DEPTH}+128")
++message(STATUS "Model test: reserve ${CTX} positions, prefill ${DEPTH} tokens, decode 128.")
+ set(best 0)
+ set(base -b "${BATCH}" -ub "${UBATCH}" -fa on -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" -t "${THREADS}"
+     --moe-cache-mib "${MOE_CACHE_MIB}" --moe-cache-cpu-share "${MOE_CPU_SHARE}")
+@@ -237,7 +241,7 @@
+     if(ngl GREATER 1)
+         list(APPEND args -ncmoe "${CPU_MOE_LAYERS}")
+     endif()
+-    set(sizes 1048576 "${ctx}")
++    set(sizes 1048576 "${CTX}")
+     list(REMOVE_DUPLICATES sizes)
+     set(ready OFF)
+     foreach(size IN LISTS sizes)
+@@ -255,7 +259,7 @@
+             math(EXPR gpu "${CMAKE_MATCH_1}+${CMAKE_MATCH_2}+${CMAKE_MATCH_3}")
+         endif()
+         message(STATUS "ngl=${ngl} ctx=${size} estimated host=${host} MiB GPU=${gpu} MiB")
+-        if(size EQUAL ctx AND host LESS_EQUAL 27648 AND gpu LESS_EQUAL 3072 AND (ngl EQUAL 0 OR gpu GREATER 0))
++        if(size EQUAL CTX AND host LESS_EQUAL 27648 AND gpu LESS_EQUAL 3072 AND (ngl EQUAL 0 OR gpu GREATER 0))
+             set(ready ON)
+         endif()
+     endforeach()
+@@ -264,16 +268,24 @@
+         continue()
+     endif()
+     set(bench_log "${results}/ngl-${ngl}-bench.log")
+-    set(verbose "")
+-    if(KV_HOT_ROWS GREATER 0)
+-        set(verbose -v)
+-    endif()
+-    execute_process(COMMAND "${BIN_DIR}/llama-bench${ext}" -m "${model}" ${args} -d "${DEPTH}" -p 0 -n 128 -r 1 -o json --progress ${verbose}
++    execute_process(COMMAND "${BIN_DIR}/llama-bench${ext}" -m "${model}" ${args} -c "${CTX}" -d "${DEPTH}" -p 0 -n 128 -r 1 -o json --progress -v
+         RESULT_VARIABLE rc OUTPUT_VARIABLE data ERROR_FILE "${bench_log}")
+     file(WRITE "${results}/ngl-${ngl}.json" "${data}")
+     if(NOT rc STREQUAL "0")
+         message(WARNING "Benchmark failed for ngl=${ngl}. Check ${bench_log}")
+         continue()
++    endif()
++    file(STRINGS "${bench_log}" index_info REGEX "QSA index: ")
++    if(index_info)
++        message(STATUS "${index_info}")
++    endif()
++    if(DEPTH GREATER 0)
++        file(STRINGS "${bench_log}" completed REGEX "prefill complete: input_tokens=${DEPTH} context=")
++        if(NOT completed)
++            message(WARNING "Expected ${DEPTH} prefilled tokens. Check ${bench_log}")
++            continue()
++        endif()
++        message(STATUS "${completed}")
+     endif()
+     if(KV_HOT_ROWS GREATER 0)
+         file(STRINGS "${bench_log}" stats REGEX "QSA hot layer")
+@@ -347,7 +359,7 @@
+ if(NOT SPEC_TYPE STREQUAL "none")
+     message(WARNING "Server only: ${SPEC_TYPE} is excluded from timings and memory estimates. MTP needs compatible weights and extra memory.")
+ endif()
+-set(command "& '${server}' -m '${model_ps}' ${options} -c ${ctx} -np 1 -fit off -cram 0 -ctxcp 0 --host 127.0.0.1 ${spec}")
++set(command "& '${server}' -m '${model_ps}' ${options} -c ${CTX} -np 1 -fit off -cram 0 -ctxcp 0 --host 127.0.0.1 ${spec}")
+ string(ASCII 239 187 191 utf8_bom)
+ file(WRITE "${results}/server.ps1" "${utf8_bom}${server_env}${command}\n")
+ message(STATUS "PowerShell server command saved in ${results}/server.ps1")
+diff --git a/omen4/compare.cmake b/omen4/compare.cmake
+--- a/omen4/compare.cmake
++++ b/omen4/compare.cmake
+@@ -2,12 +2,27 @@
+ get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+ include("${CMAKE_CURRENT_LIST_DIR}/settings.cmake")
+ omen_default(BIN_DIR "${root}/build-cuda/bin/Release")
+-omen_default(CTX 510000)
+ omen_default(LAYERS 99)
+ omen_default(THREADS 4)
+ omen_default(GENERATE 64)
++omen_default(PROFILES "tier_v10")
+ omen_default(RECORDS 260)
+-omen_default(PROFILES "previous;current;share0;short")
++unset(ENV{LLAMA_OMEN_PROMPT_TOKENS})
++set(exact_depth OFF)
++if(NOT DEFINED PROMPT AND NOT DEPTH STREQUAL "0")
++    if(NOT DEPTH MATCHES "^[1-9][0-9]*$" OR DEPTH LESS 2 OR DEPTH GREATER 1048576)
++        message(FATAL_ERROR "Choose 2 <= DEPTH <= 1048576.")
++    endif()
++    set(ENV{LLAMA_OMEN_PROMPT_TOKENS} "${DEPTH}")
++    set(exact_depth ON)
++endif()
++if(NOT INDEX_TYPE MATCHES "^(same|q4_0|q8_0|f16)$")
++    message(FATAL_ERROR "Choose INDEX_TYPE same, q4_0, q8_0 or f16.")
++endif()
++if(NOT BLOCK_SIZE MATCHES "^(0|64|128)$" OR NOT TOP_BLOCKS MATCHES "^(0|[1-9][0-9]*)$" OR
++        (TOP_BLOCKS GREATER 0 AND (BLOCK_SIZE EQUAL 0 OR TOP_BLOCKS LESS 3)))
++    message(FATAL_ERROR "Choose BLOCK_SIZE 0, 64 or 128 and a compatible TOP_BLOCKS.")
++endif()
+ if(KV_HOT_ROWS STREQUAL "0")
+     set(KV_HOT_ROWS 16640)
+ endif()
+@@ -27,8 +42,21 @@
+         message(FATAL_ERROR "Missing ${key} file '${${key}}'. See omen4/README.md.")
+     endif()
+ endforeach()
+-if(NOT CTX MATCHES "^[1-9][0-9]*$" OR NOT GENERATE MATCHES "^[1-9][0-9]*$" OR GENERATE LESS 3)
++if(NOT CTX MATCHES "^[1-9][0-9]*$" OR NOT GENERATE MATCHES "^[1-9][0-9]*$" OR GENERATE LESS 3 OR CTX GREATER 2147483647 OR GENERATE GREATER CTX)
+     message(FATAL_ERROR "Choose a positive CTX and at least 3 generated tokens.")
++endif()
++if(NOT PROFILES)
++    message(FATAL_ERROR "Choose at least one comparison profile.")
++endif()
++if(exact_depth)
++    math(EXPR required "${DEPTH} + ${GENERATE}")
++    math(EXPR max_prompt "${CTX} - 4")
++    if(required GREATER CTX OR DEPTH GREATER max_prompt OR ("short" IN_LIST PROFILES AND (required GREATER 32768 OR DEPTH GREATER 32764)))
++        message(FATAL_ERROR "DEPTH=${DEPTH} and GENERATE=${GENERATE} do not fit CTX=${CTX} or the short profile (32768).")
++    endif()
++    message(STATUS "Each profile will prefill ${DEPTH} synthetic tokens before generation.")
++else()
++    message(STATUS "Using the original prompt length. No expansion or truncation.")
+ endif()
+ string(TIMESTAMP stamp "%Y%m%d-%H%M%S")
+ string(RANDOM LENGTH 5 ALPHABET "0123456789" run_id)
+@@ -48,14 +76,16 @@
+ endif()
+ message(STATUS "Local logs and CSV in ${out}")
+ file(WRITE "${out}/rates.csv" "profile,context,prompt_tokens,prefill_tps,decode_runs,decode_tps\n")
+-file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms,ram_free_mib,vram_free_mib,budget_mib,resident_mib,cold_mib,file_mib,evictions,read_bytes,write_bytes,read_ms,write_ms,blocked,prefetch_bytes,promoted_bytes,useful_pages,unused_pages,discarded_pages,moe_pauses,prefetch_ms,prefetch_error,pinned_bytes,l2_hits,l2_fills,seeded_rows,pinned_upload_bytes,read_pages,read_runs,write_pages,write_calls,append_pages,append_calls,mmap_bytes,mmap_views,mmap_fallbacks,queue_peak,load_ms\n")
++file(WRITE "${out}/cache.csv" "profile,samples,over_capacity_samples,kv_hits,kv_misses,kv_copied_bytes,slot_bytes,copies,scatters,plan_submit_ms,wait_ms,moe_uploaded_bytes,moe_cpu_misses,borrowed_bytes,host_lookups,ids_wait_ms,plan_ms,submit_ms,ram_free_mib,vram_free_mib,budget_mib,resident_mib,cold_mib,file_mib,evictions,read_bytes,write_bytes,read_ms,write_ms,blocked,prefetch_bytes,promoted_bytes,useful_pages,unused_pages,discarded_pages,moe_pauses,prefetch_ms,prefetch_error,pinned_bytes,l2_hits,l2_fills,seeded_rows,pinned_upload_bytes,read_pages,read_runs,write_pages,write_calls,append_pages,append_calls,mmap_bytes,mmap_views,mmap_fallbacks,queue_peak,load_ms,index_layers,index_streams,index_cells,index_head_size,index_block,index_type,index_row_bytes,index_tensor_mib,index_cell_arrays_mib\n")
+ 
+ function(cache_snapshot log profile)
+-    file(STRINGS "${log}" lines REGEX "QSA sample:|QSA hot total: hits=|QSA hot timing:|QSA tier total:|QSA disk I/O:|QSA prefetch:|QSA pinned total:|MoE cache total: hits=")
++    file(STRINGS "${log}" lines REGEX "QSA index:|QSA sample:|QSA hot total: hits=|QSA hot timing:|QSA tier total:|QSA disk I/O:|QSA prefetch:|QSA pinned total:|MoE cache total: hits=")
+     set(samples 0)
+     set(over 0)
+     foreach(line IN LISTS lines)
+-        if(line MATCHES "QSA sample:")
++        if(line MATCHES "QSA index:")
++            set(idx "${line}")
++        elseif(line MATCHES "QSA sample:")
+             math(EXPR samples "${samples} + 1")
+             if(line MATCHES "hot=cpu_over_capacity")
+                 math(EXPR over "${over} + 1")
+@@ -98,13 +128,20 @@
+             string(APPEND row ",${CMAKE_MATCH_1}")
+         endforeach()
+     endforeach()
++    foreach(key IN ITEMS layers streams cells head_size block type row_bytes tensor_mib cell_arrays_mib)
++        string(REGEX MATCH " ${key}=([a-z0-9_.]+)" field "${idx}")
++        string(APPEND row ",${CMAKE_MATCH_1}")
++    endforeach()
++    if(idx)
++        message(STATUS "${idx}")
++    endif()
+     file(APPEND "${out}/cache.csv" "${row}\n")
+ endfunction()
+ unset(ENV{LLAMA_KV_ROWS_DISABLE})
+ set(ENV{LLAMA_QSA_LOG_EVERY} "${QSA_LOG_EVERY}")
+-set(ENV{LLAMA_QSA_INDEX_TYPE} same)
+-set(ENV{LLAMA_QSA_BLOCK_SIZE} 0)
+-set(ENV{LLAMA_QSA_TOP_BLOCKS} 0)
++set(ENV{LLAMA_QSA_INDEX_TYPE} "${INDEX_TYPE}")
++set(ENV{LLAMA_QSA_BLOCK_SIZE} "${BLOCK_SIZE}")
++set(ENV{LLAMA_QSA_TOP_BLOCKS} "${TOP_BLOCKS}")
+ foreach(key IN ITEMS GGML_CPU_QSA_DECODE GGML_CPU_QSA_BATCH LLAMA_QSA_POOL_FAST)
+     set(ENV{${key}} 1)
+ endforeach()
+@@ -213,6 +250,11 @@
+         message(WARNING "${profile} failed or has incomplete timings. See ${log}")
+         continue()
+     endif()
++    if(exact_depth AND (NOT prompt_n EQUAL DEPTH OR NOT text MATCHES "Synthetic prefill complete: input_tokens=${DEPTH}([^0-9]|$)"))
++        list(APPEND failed "${profile}")
++        message(WARNING "${profile} expected ${DEPTH} input tokens, timed ${prompt_n}. Check the build and ${log}")
++        continue()
++    endif()
+     file(APPEND "${out}/rates.csv" "${profile},${ctx},${prompt_n},${prompt_rate},${decode_n},${decode_rate}\n")
+     cache_snapshot("${log}" "${profile}")
+     message(STATUS "${profile} prefill=${prompt_rate} t/s (${prompt_n} tokens) decode=${decode_rate} t/s (${decode_n} runs)")
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -306,6 +306,15 @@
+         const size_t memory_size_k = size_k_bytes();
+         const size_t memory_size_v = size_v_bytes();
+ 
++        if (model.arch == LLM_ARCH_QWEN4EXP && std::strcmp(name_tag, "idx_") == 0 && !layers.empty()) {
++            // The index layers share the position, shift, extension and sequence arrays.
++            const size_t cell_bytes = 2*sizeof(llama_pos) + sizeof(llama_kv_cell_ext) + sizeof(llama_kv_cells::seq_set_t);
++            LLAMA_LOG_INFO("QSA index: layers=%zu streams=%u cells=%u head_size=%u block=%u type=%s row_bytes=%zu tensor_mib=%.3f cell_arrays_mib=%.3f mode=%s\n",
++                    layers.size(), n_stream, kv_size, hparams.indexer_head_size, hparams.indexer_kpool,
++                    ggml_type_name(type_k), layers.front().k->nb[1], memory_size_k / 1048576.0,
++                    cell_bytes*kv_size*n_stream / 1048576.0, no_alloc ? "estimate" : "allocated");
++        }
++
+         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
+                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -6,8 +6,10 @@
+ #include "llama.h"
+ #include "chat.h"
+ 
++#include <charconv>
+ #include <clocale>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
+@@ -297,7 +299,27 @@
+         }
+     }
+ 
+-    // Tokenize negative prompt
++    // Expand only the synthetic benchmark seed. Keep a leading BOS once.
++    const char * bench_tokens = std::getenv("LLAMA_OMEN_PROMPT_TOKENS");
++    if (bench_tokens) {
++        int depth = 0;
++        const char * end = bench_tokens + std::strlen(bench_tokens);
++        const auto parsed = std::from_chars(bench_tokens, end, depth);
++        const size_t first = llama_vocab_get_add_bos(vocab) && !embd_inp.empty() && embd_inp.front() == llama_vocab_bos(vocab) ? 1 : 0;
++        if (parsed.ec != std::errc() || parsed.ptr != end || depth < 2 || depth > n_ctx - 4 ||
++                params.n_predict < 1 || params.n_predict > n_ctx - depth || params.conversation_mode ||
++                params.interactive || !path_session.empty() || !mem || llama_model_has_encoder(model) || embd_inp.size() <= first) {
++            LOG_ERR("LLAMA_OMEN_PROMPT_TOKENS requires a plain seed, no session, and room for prompt and generation\n");
++            return 1;
++        }
++        const size_t seed = embd_inp.size();
++        embd_inp.resize(depth);
++        for (size_t i = seed; i < embd_inp.size(); ++i) {
++            embd_inp[i] = embd_inp[i - (seed - first)];
++        }
++        LOG_INF("Synthetic prompt: seed_tokens=%zu input_tokens=%zu context=%d\n", seed, embd_inp.size(), n_ctx);
++    }
++
+     if ((int) embd_inp.size() > n_ctx - 4) {
+         LOG_ERR("%s: prompt is too long (%d tokens, max %d)\n", __func__, (int) embd_inp.size(), n_ctx - 4);
+         return 1;
+@@ -647,6 +669,15 @@
+                     return 1;
+                 }
+                 n_session_consumed += embd.size();
++                if (bench_tokens && n_past == (int) embd_inp.size()) {
++                    llama_synchronize(ctx);
++                    const int actual = llama_memory_seq_pos_max(mem, 0) + 1;
++                    if (actual != n_past) {
++                        LOG_ERR("Synthetic prefill expected %d tokens, got %d\n", n_past, actual);
++                        return 1;
++                    }
++                    LOG_INF("Synthetic prefill complete: input_tokens=%d\n", actual);
++                }
+                 if (save_now) {
+                     session_do_save = false;
+                 }
+@@ -694,6 +725,10 @@
+                 common_sampler_accept(smpl, embd_inp[n_consumed], /* accept_grammar= */ false);
+ 
+                 ++n_consumed;
++                // Keep the last prompt batch out of the single-token decode timings.
++                if (bench_tokens && params.n_batch >= 3 && (int) embd.size() == params.n_batch - 1 && (int) embd_inp.size() - n_consumed == 2) {
++                    break;
++                }
+                 if ((int) embd.size() == params.n_batch) {
+                     break;
+                 }
+diff --git a/tools/llama-bench/README.md b/tools/llama-bench/README.md
+--- a/tools/llama-bench/README.md
++++ b/tools/llama-bench/README.md
+@@ -52,6 +52,7 @@
+   -n, --n-gen <n>                           (default: 128)
+   -pg <pp,tg>                               (default: )
+   -d, --n-depth <n>                         (default: 0)
++  -c, --ctx-size <n>                        reserve context independently of input length (default: auto)
+   -b, --batch-size <n>                      (default: 2048)
+   -ub, --ubatch-size <n>                    (default: 512)
+   -ctk, --cache-type-k <t>                  (default: f16)
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -378,6 +378,7 @@
+     output_formats                   output_format_stderr;
+     size_t                           moe_cache_mib = 0;
+     float                            moe_cache_cpu_share = 0.0f;
++    uint32_t                         ctx_size = 0;
+ };
+ 
+ static const cmd_params cmd_params_defaults = {
+@@ -464,6 +465,7 @@
+     printf("  -n, --n-gen <n>                                   (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
+     printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
+     printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
++    printf("  -c, --ctx-size <n>                          reserve context independently of input length (default: auto)\n");
+     printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
+     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
+     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
+@@ -593,6 +595,18 @@
+                 }
+                 auto p = parse_int_range(argv[i]);
+                 params.n_depth.insert(params.n_depth.end(), p.begin(), p.end());
++            } else if (arg == "-c" || arg == "--ctx-size") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                size_t end;
++                const int size = std::stoi(argv[i], &end);
++                if (size < 1 || end != std::strlen(argv[i])) {
++                    invalid_param = true;
++                    break;
++                }
++                params.ctx_size = size;
+             } else if (arg == "-b" || arg == "--batch-size") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -2344,6 +2358,15 @@
+         auto mparams = inst.to_llama_mparams();
+         auto cparams = inst.to_llama_cparams();
+ 
++        if (params.ctx_size) {
++            if (params.ctx_size < cparams.n_ctx) {
++                fprintf(stderr, "llama-bench: --ctx-size %u cannot fit %u tokens\n", params.ctx_size, cparams.n_ctx);
++                llama_model_free(lmodel);
++                return 1;
++            }
++            cparams.n_ctx = params.ctx_size;
++        }
++
+         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
+                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
+ 
+@@ -2358,17 +2381,15 @@
+                 prev_inst = nullptr;
+             }
+ 
+-            // use default n_gpu_layers and n_ctx so common_fit_params can adjust them
++            // Let common_fit_params choose the number of GPU layers.
+             mparams.n_gpu_layers          = llama_model_default_params().n_gpu_layers;
+             mparams.tensor_split          = fit_tensor_split.data();
+             mparams.tensor_buft_overrides = fit_overrides.data();
+-            cparams.n_ctx                 = 0;
+ 
+             std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);
+ 
+             // fit at least the requested minimum context size, not just the tokens the benchmark processes
+-            uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
+-            cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
++            cparams.n_ctx = std::max(cparams.n_ctx, inst.fit_min_ctx);
+ 
+             common_fit_params({ inst.model }, &mparams, &cparams,
+                 fit_tensor_split.data(),
+@@ -2503,6 +2524,11 @@
+                         exit(1);
+                     }
+ 
++                    if (params.progress && llama_get_memory(ctx)) {
++                        const llama_pos last = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
++                        fprintf(stderr, "llama-bench: prefill complete: input_tokens=%d context=%u\n", last + 1, llama_n_ctx(ctx));
++                    }
++
+                     // A long prompt can take several GiB. Only keep a copy if another run can use it.
+                     if (i + 1 < params.reps || ((size_t) params_idx < params_count && params_instances[params_idx].n_depth == t.n_depth)) {
+                         cstate.depth = t.n_depth;
+diff --git a/omen4/kvmem-analysis.md b/omen4/kvmem-analysis.md
+--- a/omen4/kvmem-analysis.md
++++ b/omen4/kvmem-analysis.md
+@@ -49,16 +49,16 @@
+ 
+ ## Windows 实机对照
+ 
+-在已有 V6 源码根目录执行，先停止占显存的服务。需要已配置 CUDA 12.x 和 sm_61 的 build-cuda。测试使用 llama-completion，保留适配器和采样器，排除 HTTP 与聊天模板。可加上 "-DPROMPT=D:/docs/sample.txt" 改用代表性输入，短上下文对照须留出生成空间。
++在最新源码根目录执行，先停止占显存的服务。需要已配置 CUDA 12.x 和 sm_61 的 build-cuda。测试使用 llama-completion，保留适配器和采样器，排除 HTTP 与聊天模板。可加上 "-DPROMPT=D:/docs/sample.txt" 改用代表性输入，短上下文对照须留出生成空间。
+ 
+ ```powershell
+ cmake --build build-cuda --config Release --parallel 3 --target llama-completion
+ $model = '../Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
+ $lora = '../Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf'
+-cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;short;share0;pascal_off;tier" -DGENERATE=128 -DQSA_LOG_EVERY=16 -P omen4/compare.cmake
++cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;share0;pascal_off;tier" -DCTX=1048576 -DDEPTH=732768 -DGENERATE=128 -DQSA_LOG_EVERY=16 -P omen4/compare.cmake
+ ```
+ 
+-current 为原生池化、510K、专家自动拟合和 CPU 分摊 0.4。short 仅请求 32K。share0 关 CPU 缺失分摊。pascal_off 禁用实验性 Pascal 行内核。tier 设每层热槽 8,192。自动拟合可能连带改变批次、加载模式和专家预算，先核对每组日志里的 common_moe_cache_fit，再固定关键变量复测。每组至少重复三次，交换顺序，查看 build-omen4-results/compare-*/rates.csv 和编号日志。要单独验证主存压力，在原服务器命令中只追加 -lm mmap 对照，观察硬错误、共享显存及上传速度。KVMem 的 STRATA_POLY_MIRROR 不控制 llama.cpp。
++current 为原生池化、1M 容量、专家自动拟合和 CPU 分摊 0.4。short 仅请求 32K，需单独指定较小的 DEPTH。share0 关 CPU 缺失分摊。pascal_off 禁用实验性 Pascal 行内核。tier 默认每层热槽 16,640。自动拟合可能连带改变批次、加载模式和专家预算，先核对每组日志里的 common_moe_cache_fit，再固定关键变量复测。每组至少重复三次，交换顺序，查看 build-omen4-results/compare-*/rates.csv 和编号日志。要单独验证主存压力，在原服务器命令中只追加 -lm mmap 对照，观察硬错误、共享显存及上传速度。KVMem 的 STRATA_POLY_MIRROR 不控制 llama.cpp。
+ 
+ ## 依据
+ 
+diff --git a/omen4/qsa-732768.csv b/omen4/qsa-732768.csv
+new file mode 100644
+--- /dev/null
++++ b/omen4/qsa-732768.csv
+@@ -0,0 +1,5 @@
++tool,model,backend,adapter,context_cells,prefill_tokens,generated_tokens,timed_decode_steps,first_decode_visible,index_layers,index_head_size,index_type,index_row_bytes,index_tensor_mib,block_tokens,complete_blocks_at_prefill,tail_tokens_at_prefill,active_hot_rows,first_decode_selected_blocks,first_decode_logical_rows,first_decode_skipped_pct
++llama-bench,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,none,1048576,732768,128,128,732769,1,128,q4_0,144,144.0,128,5724,96,0,16,2145,99.71
++llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,128,5724,96,0,16,2145,99.71
++llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,128,5724,96,17408,16,2145,99.71
++llama-completion,synthetic-qwen4exp-moe-2.84M,Apple M4 CPU x86_64,synthetic-attention-lora,1048576,732768,64,63,732769,1,128,q4_0,144,144.0,4,183192,0,0,512,2049,99.72
+diff --git a/omen4/changes.patch b/omen4/changes.patch
+--- a/omen4/changes.patch
++++ b/omen4/changes.patch
+@@ -682,12 +682,10 @@
+          if (!ctx) {
+              throw std::runtime_error("failed to create ggml context for kv cache");
+          }
+-@@ -271,6 +281,18 @@
+- 
+-             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
++@@ -273,6 +283,18 @@
+          }
+-+    }
+-+
++     }
++
+ +    if (tier_ctx) {
+ +        tier = std::make_unique<llama_kv_tier>(tier_ctx.get(), hparams);
+ +        auto buf = tier->bind(tier_ctx.get());
+@@ -698,10 +696,28 @@
+ +            }
+ +        }
+ +        ctxs_bufs.bufs.emplace_back(std::move(tier_ctx), std::move(buf));
+-     }
+- 
+++    }
+++
+      // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+-@@ -427,9 +449,14 @@
++     for (auto & [buft, ctx] : ctx_map) {
++         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
++@@ -283,6 +305,15 @@
++     {
++         const size_t memory_size_k = size_k_bytes();
++         const size_t memory_size_v = size_v_bytes();
+++
+++        if (model.arch == LLM_ARCH_QWEN4EXP && std::strcmp(name_tag, "idx_") == 0 && !layers.empty()) {
+++            // The index layers share the position, shift, extension and sequence arrays.
+++            const size_t cell_bytes = 2*sizeof(llama_pos) + sizeof(llama_kv_cell_ext) + sizeof(llama_kv_cells::seq_set_t);
+++            LLAMA_LOG_INFO("QSA index: layers=%zu streams=%u cells=%u head_size=%u block=%u type=%s row_bytes=%zu tensor_mib=%.3f cell_arrays_mib=%.3f mode=%s\n",
+++                    layers.size(), n_stream, kv_size, hparams.indexer_head_size, hparams.indexer_kpool,
+++                    ggml_type_name(type_k), layers.front().k->nb[1], memory_size_k / 1048576.0,
+++                    cell_bytes*kv_size*n_stream / 1048576.0, no_alloc ? "estimate" : "allocated");
+++        }
++
++         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
++                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
++@@ -427,9 +458,14 @@
+          v_heads[s] = 0;
+      }
+  
+@@ -717,7 +733,7 @@
+          }
+      }
+  }
+-@@ -2586,6 +2613,29 @@
++@@ -2586,6 +2622,29 @@
+      io.write(&n_rot_k, sizeof(n_rot_k));
+      io.write(&n_rot_v, sizeof(n_rot_v));
+  
+@@ -747,7 +763,7 @@
+      // Iterate and write all the keys first, each row is a cell
+      // Get whole range at a time
+      for (const auto & layer : layers) {
+-@@ -2607,7 +2657,7 @@
++@@ -2607,7 +2666,7 @@
+          for (const auto & range : cr.data) {
+              const size_t range_size = range.second - range.first;
+              const size_t buf_size = range_size * k_size_row;
+@@ -756,7 +772,7 @@
+          }
+      }
+  
+-@@ -2634,7 +2684,7 @@
++@@ -2634,7 +2693,7 @@
+              for (const auto & range : cr.data) {
+                  const size_t range_size = range.second - range.first;
+                  const size_t buf_size = range_size * v_size_row;
+@@ -765,7 +781,7 @@
+              }
+          }
+      } else {
+-@@ -2910,6 +2960,24 @@
++@@ -2910,6 +2969,24 @@
+          return false;
+      }
+  
+@@ -790,7 +806,7 @@
+      // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
+      for (const auto & layer : layers) {
+          const uint32_t il = layer.il;
+-@@ -2937,7 +3005,7 @@
++@@ -2937,7 +3014,7 @@
+          }
+  
+          for (const auto & r : runs) {
+@@ -799,7 +815,7 @@
+          }
+      }
+  
+-@@ -2971,7 +3039,7 @@
++@@ -2971,7 +3048,7 @@
+              }
+  
+              for (const auto & r : runs) {
+@@ -808,7 +824,7 @@
+              }
+          }
+      } else {
+-@@ -3068,6 +3136,9 @@
++@@ -3068,6 +3145,9 @@
+  
+      const auto & cells = v_cells[strm];
+  
+@@ -818,7 +834,7 @@
+      const uint32_t cell_count = sinfo.size();
+  
+      const bool is_contiguous = sinfo.is_contiguous();
+-@@ -3194,6 +3265,11 @@
++@@ -3194,6 +3274,11 @@
+          return true;
+      }
+  
+@@ -4239,19 +4255,109 @@
+ +    }
+ +    return 0;
+ +}
++diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
++--- a/tools/completion/completion.cpp
+++++ b/tools/completion/completion.cpp
++@@ -6,8 +6,10 @@
++ #include "llama.h"
++ #include "chat.h"
++
+++#include <charconv>
++ #include <clocale>
++ #include <cstdio>
+++#include <cstdlib>
++ #include <cstring>
++ #include <ctime>
++ #include <fstream>
++@@ -297,7 +299,27 @@
++         }
++     }
++
++-    // Tokenize negative prompt
+++    // Expand only the synthetic benchmark seed. Keep a leading BOS once.
+++    const char * bench_tokens = std::getenv("LLAMA_OMEN_PROMPT_TOKENS");
+++    if (bench_tokens) {
+++        int depth = 0;
+++        const char * end = bench_tokens + std::strlen(bench_tokens);
+++        const auto parsed = std::from_chars(bench_tokens, end, depth);
+++        const size_t first = llama_vocab_get_add_bos(vocab) && !embd_inp.empty() && embd_inp.front() == llama_vocab_bos(vocab) ? 1 : 0;
+++        if (parsed.ec != std::errc() || parsed.ptr != end || depth < 2 || depth > n_ctx - 4 ||
+++                params.n_predict < 1 || params.n_predict > n_ctx - depth || params.conversation_mode ||
+++                params.interactive || !path_session.empty() || !mem || llama_model_has_encoder(model) || embd_inp.size() <= first) {
+++            LOG_ERR("LLAMA_OMEN_PROMPT_TOKENS requires a plain seed, no session, and room for prompt and generation\n");
+++            return 1;
+++        }
+++        const size_t seed = embd_inp.size();
+++        embd_inp.resize(depth);
+++        for (size_t i = seed; i < embd_inp.size(); ++i) {
+++            embd_inp[i] = embd_inp[i - (seed - first)];
+++        }
+++        LOG_INF("Synthetic prompt: seed_tokens=%zu input_tokens=%zu context=%d\n", seed, embd_inp.size(), n_ctx);
+++    }
+++
++     if ((int) embd_inp.size() > n_ctx - 4) {
++         LOG_ERR("%s: prompt is too long (%d tokens, max %d)\n", __func__, (int) embd_inp.size(), n_ctx - 4);
++         return 1;
++@@ -647,6 +669,15 @@
++                     return 1;
++                 }
++                 n_session_consumed += embd.size();
+++                if (bench_tokens && n_past == (int) embd_inp.size()) {
+++                    llama_synchronize(ctx);
+++                    const int actual = llama_memory_seq_pos_max(mem, 0) + 1;
+++                    if (actual != n_past) {
+++                        LOG_ERR("Synthetic prefill expected %d tokens, got %d\n", n_past, actual);
+++                        return 1;
+++                    }
+++                    LOG_INF("Synthetic prefill complete: input_tokens=%d\n", actual);
+++                }
++                 if (save_now) {
++                     session_do_save = false;
++                 }
++@@ -694,6 +725,10 @@
++                 common_sampler_accept(smpl, embd_inp[n_consumed], /* accept_grammar= */ false);
++
++                 ++n_consumed;
+++                // Keep the last prompt batch out of the single-token decode timings.
+++                if (bench_tokens && params.n_batch >= 3 && (int) embd.size() == params.n_batch - 1 && (int) embd_inp.size() - n_consumed == 2) {
+++                    break;
+++                }
++                 if ((int) embd.size() == params.n_batch) {
++                     break;
++                 }
++diff --git a/tools/llama-bench/README.md b/tools/llama-bench/README.md
++--- a/tools/llama-bench/README.md
+++++ b/tools/llama-bench/README.md
++@@ -52,6 +52,7 @@
++   -n, --n-gen <n>                           (default: 128)
++   -pg <pp,tg>                               (default: )
++   -d, --n-depth <n>                         (default: 0)
+++  -c, --ctx-size <n>                        reserve context independently of input length (default: auto)
++   -b, --batch-size <n>                      (default: 2048)
++   -ub, --ubatch-size <n>                    (default: 512)
++   -ctk, --cache-type-k <t>                  (default: f16)
+ diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+ --- a/tools/llama-bench/llama-bench.cpp
+ +++ b/tools/llama-bench/llama-bench.cpp
+-@@ -376,6 +376,8 @@
++@@ -376,6 +376,9 @@
+      bool                             no_warmup;
+      output_formats                   output_format;
+      output_formats                   output_format_stderr;
+ +    size_t                           moe_cache_mib = 0;
+ +    float                            moe_cache_cpu_share = 0.0f;
+++    uint32_t                         ctx_size = 0;
+  };
+  
+  static const cmd_params cmd_params_defaults = {
+-@@ -471,6 +473,8 @@
++@@ -462,6 +465,7 @@
++     printf("  -n, --n-gen <n>                                   (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
++     printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
++     printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
+++    printf("  -c, --ctx-size <n>                          reserve context independently of input length (default: auto)\n");
++     printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
++     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
++     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
++@@ -471,6 +475,8 @@
+      printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
+      printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
+      printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+@@ -4260,7 +4366,26 @@
+      printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+      printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
+      printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
+-@@ -699,6 +703,28 @@
++@@ -589,6 +595,18 @@
++                 }
++                 auto p = parse_int_range(argv[i]);
++                 params.n_depth.insert(params.n_depth.end(), p.begin(), p.end());
+++            } else if (arg == "-c" || arg == "--ctx-size") {
+++                if (++i >= argc) {
+++                    invalid_param = true;
+++                    break;
+++                }
+++                size_t end;
+++                const int size = std::stoi(argv[i], &end);
+++                if (size < 1 || end != std::strlen(argv[i])) {
+++                    invalid_param = true;
+++                    break;
+++                }
+++                params.ctx_size = size;
++             } else if (arg == "-b" || arg == "--batch-size") {
++                 if (++i >= argc) {
++                     invalid_param = true;
++@@ -699,6 +717,28 @@
+                  }
+                  auto p = parse_int_range(argv[i], /*allow_negative=*/true);
+                  params.n_gpu_layers.insert(params.n_gpu_layers.end(), p.begin(), p.end());
+@@ -4289,7 +4414,7 @@
+              } else if (arg == "-ncmoe" || arg == "--n-cpu-moe") {
+                  if (++i >= argc) {
+                      invalid_param = true;
+-@@ -1209,6 +1235,8 @@
++@@ -1209,6 +1249,8 @@
+      bool               repack;
+      size_t             fit_target;
+      uint32_t           fit_min_ctx;
+@@ -4298,7 +4423,7 @@
+  
+      llama_model_params to_llama_mparams() const {
+          llama_model_params mparams = llama_model_default_params();
+-@@ -1286,6 +1314,8 @@
++@@ -1286,6 +1328,8 @@
+          cparams.embeddings      = embeddings;
+          cparams.op_offload      = !no_op_offload;
+          cparams.swa_full        = false;
+@@ -4307,7 +4432,7 @@
+  
+          return cparams;
+      }
+-@@ -1357,6 +1387,8 @@
++@@ -1357,6 +1401,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4316,7 +4441,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1395,6 +1427,8 @@
++@@ -1395,6 +1441,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4325,7 +4450,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1433,6 +1467,8 @@
++@@ -1433,6 +1481,8 @@
+                  /* .repack                = */ rpk,
+                  /* .fit_target            = */ fpt,
+                  /* .fit_min_ctx           = */ fpc,
+@@ -4334,7 +4459,7 @@
+              };
+              instances.push_back(instance);
+          }
+-@@ -1476,6 +1512,8 @@
++@@ -1476,6 +1526,8 @@
+      bool                     repack;
+      size_t                   fit_target;
+      uint32_t                 fit_min_ctx;
+@@ -4343,7 +4468,7 @@
+      int                      n_prompt;
+      int                      n_gen;
+      int                      n_depth;
+-@@ -1517,6 +1555,8 @@
++@@ -1517,6 +1569,8 @@
+          repack         = inst.repack;
+          fit_target     = inst.fit_target;
+          fit_min_ctx    = inst.fit_min_ctx;
+@@ -4352,7 +4477,7 @@
+          n_prompt       = inst.n_prompt;
+          n_gen          = inst.n_gen;
+          n_depth        = inst.n_depth;
+-@@ -1576,6 +1616,7 @@
++@@ -1576,6 +1630,7 @@
+              "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+              "embeddings",
+              "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+@@ -4360,7 +4485,7 @@
+              "n_prompt",       "n_gen",          "n_depth",
+              "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+          };
+-@@ -1589,14 +1630,14 @@
++@@ -1589,14 +1644,14 @@
+              field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
+              field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
+              field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
+@@ -4377,7 +4502,7 @@
+              return FLOAT;
+          }
+          if (field == "load_mode" || field == "lazy_mode") {
+-@@ -1676,6 +1717,8 @@
++@@ -1676,6 +1731,8 @@
+                                              std::to_string(repack),
+                                              std::to_string(fit_target),
+                                              std::to_string(fit_min_ctx),
+@@ -4386,7 +4511,7 @@
+                                              std::to_string(n_prompt),
+                                              std::to_string(n_gen),
+                                              std::to_string(n_depth),
+-@@ -2011,6 +2054,10 @@
++@@ -2011,6 +2068,10 @@
+          }
+          if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
+              fields.emplace_back("fit_min_ctx");
+@@ -4397,7 +4522,43 @@
+          }
+          fields.emplace_back("test");
+          fields.emplace_back("t/s");
+-@@ -2456,10 +2503,12 @@
++@@ -2297,6 +2358,15 @@
++         auto mparams = inst.to_llama_mparams();
++         auto cparams = inst.to_llama_cparams();
++
+++        if (params.ctx_size) {
+++            if (params.ctx_size < cparams.n_ctx) {
+++                fprintf(stderr, "llama-bench: --ctx-size %u cannot fit %u tokens\n", params.ctx_size, cparams.n_ctx);
+++                llama_model_free(lmodel);
+++                return 1;
+++            }
+++            cparams.n_ctx = params.ctx_size;
+++        }
+++
++         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
++                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
++
++@@ -2311,17 +2381,15 @@
++                 prev_inst = nullptr;
++             }
++
++-            // use default n_gpu_layers and n_ctx so common_fit_params can adjust them
+++            // Let common_fit_params choose the number of GPU layers.
++             mparams.n_gpu_layers          = llama_model_default_params().n_gpu_layers;
++             mparams.tensor_split          = fit_tensor_split.data();
++             mparams.tensor_buft_overrides = fit_overrides.data();
++-            cparams.n_ctx                 = 0;
++
++             std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);
++
++             // fit at least the requested minimum context size, not just the tokens the benchmark processes
++-            uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
++-            cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
+++            cparams.n_ctx = std::max(cparams.n_ctx, inst.fit_min_ctx);
++
++             common_fit_params({ inst.model }, &mparams, &cparams,
++                 fit_tensor_split.data(),
++@@ -2456,10 +2524,17 @@
+                          exit(1);
+                      }
+  
+@@ -4405,6 +4566,11 @@
+ -                    cstate.depth = t.n_depth;
+ -                    cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
+ -                    llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
+++                    if (params.progress && llama_get_memory(ctx)) {
+++                        const llama_pos last = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+++                        fprintf(stderr, "llama-bench: prefill complete: input_tokens=%d context=%u\n", last + 1, llama_n_ctx(ctx));
+++                    }
+++
+ +                    // A long prompt can take several GiB. Only keep a copy if another run can use it.
+ +                    if (i + 1 < params.reps || ((size_t) params_idx < params_count && params_instances[params_idx].n_depth == t.n_depth)) {
+ +                        cstate.depth = t.n_depth;

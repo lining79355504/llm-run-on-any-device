@@ -2,6 +2,8 @@
 
 #include "llama-ext.h"
 #include "llama-io.h"
+#include "llama-model.h"
+#include "llama-impl.h"
 
 #include <set>
 #include <stdexcept>
@@ -86,8 +88,43 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
     return buf;
 }
 
-ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
-    ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
+llama_memory_bufs::~llama_memory_bufs() {
+    if (pin_owner) {
+        bufs.clear();
+        pin_owner->host_pinned -= pinned;
+    }
+}
+
+ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name, const llama_model * pin_model) {
+    ggml_backend_buffer_ptr buf;
+    if (!no_alloc && pin_model && pin_model->hparams.budget.gpu_pin_explicit && buft == ggml_backend_cpu_buffer_type()) {
+        if (auto * host = pin_model->cuda_host_type()) {
+            const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), host);
+            if (size && pin_model->reserve_host_pin(size)) {
+                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), host));
+                size_t actual = 0;
+                if (buf) {
+                    for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                        if (!t->view_src && ggml_backend_buffer_get_type(t->buffer) == host) {
+                            actual += GGML_PAD(ggml_backend_buft_get_alloc_size(host, t), ggml_backend_buft_get_alignment(host));
+                        }
+                    }
+                }
+                GGML_ASSERT(actual <= size);
+                pin_model->host_pinned -= size - actual;
+                if (actual) {
+                    GGML_ASSERT(!pin_owner || pin_owner == pin_model);
+                    pin_owner = pin_model;
+                    pinned += actual;
+                }
+            }
+            LLAMA_LOG_INFO("Memory budget: pool=RAM stage=state name=%s requested_mib=%.3f pinned_mib=%.3f\n",
+                    name, size/1048576.0, pinned/1048576.0);
+        }
+    }
+    if (!buf) {
+        buf = alloc_buf(ctx.get(), buft, no_alloc, name);
+    }
 
     // initialize the buffer to avoid NaNs in the padding
     ggml_backend_buffer_clear(buf.get(), 0);
@@ -114,6 +151,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown
 
 // collects the tensors that a state write visits, without keeping the data
 struct llama_memory_tensors_writer : public llama_io_write_i {
+    tensor_mode mode() const override { return tensor_mode::expose; }
+
     std::set<ggml_tensor *> tensors;
     size_t size = 0;
 

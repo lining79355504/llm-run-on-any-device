@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama.h"
+#include "../src/llama-memory-budget.h"
 
 #include <string>
 #include <vector>
@@ -97,6 +98,10 @@ struct common_device_memory_data {
     size_t  context;
     size_t  compute;
     size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
+    size_t  context_spillable; // host context above the working set of the disk tier
+    llama_memory_budget budget;
+    bool moe_cache_supported = true;
+    size_t  pin_reserve; // host headroom when fitting pinned weights
     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
     size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
     bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers

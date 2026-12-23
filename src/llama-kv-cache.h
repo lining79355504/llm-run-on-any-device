@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-tier.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -158,6 +159,8 @@ public:
     //
 
     uint32_t get_size()     const;
+    llama_kv_tier * get_tier() const { return tier.get(); }
+    size_t get_paged_bytes() const { return paged_bytes; }
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -330,6 +333,9 @@ private:
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
+    std::unique_ptr<llama_kv_tier> tier;
+    size_t paged_bytes = 0;
+    ggml_backend_buffer_t tier_buf = nullptr;
     llama_memory_bufs ctxs_bufs;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())

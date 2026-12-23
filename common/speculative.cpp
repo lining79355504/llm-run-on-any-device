@@ -3253,6 +3253,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
     }
 
     // the MoE cache is only used by the target context
+    result.moe_pin_experts = false;
+    result.moe_fit_host_compute = 0;
     result.moe_cache_size = 0;
     result.moe_cache_fit  = false;
 

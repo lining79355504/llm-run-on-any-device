@@ -366,6 +366,7 @@ struct case_qsa_hot : ctx_test {
         opts.fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         auto ctx = mr.ctx(opts);
         CTX_REQUIRE(ctx, "could not create the QSA context");
+        CTX_REQUIRE(!llama_model_supports_moe_cache(mr.model), "Qwen4Exp must not create a routed expert cache");
 
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
         auto prefix = [&](int seed) {
@@ -388,6 +389,7 @@ struct case_qsa_hot : ctx_test {
         std::vector<float> expected, actual;
         CTX_REQUIRE(prefix(0) && get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "could not save QSA state");
         CTX_REQUIRE(query(expected), "reference query failed");
+        CTX_REQUIRE(llama_get_moe_cache_borrow_size(ctx.get(), nullptr) == 0, "expert weights borrowed compute memory");
         for (bool data : { false, true }) {
             llama_memory_clear(llama_get_memory(ctx.get()), data);
             CTX_REQUIRE(prefix(1) && query(actual), "could not replace the cached history");

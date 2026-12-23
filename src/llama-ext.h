@@ -6,6 +6,7 @@
 
 #include "llama.h"
 #include "llama-arch.h"
+#include "llama-memory-budget.h"
 
 #include <cstdint>
 #include <map>
@@ -115,6 +116,10 @@ struct llama_memory_breakdown_data {
     size_t model   = 0; // memory allocated for the model
     size_t context = 0; // memory allocated for the context
     size_t compute = 0; // memory allocated for temporary compute buffers
+    size_t context_spillable = 0; // part of context that can leave RAM when fitting host experts
+    size_t pin_reserve = 0; // host headroom for the same fit
+
+    llama_memory_budget budget;
 
     size_t total() const {
         return model + context + compute;
@@ -125,6 +130,7 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    bool moe_cache_supported = true;
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
@@ -146,6 +152,11 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
+
+LLAMA_API bool llama_model_supports_moe_cache(const llama_model * model);
+
+// Set after loading and before the first context is created.
+LLAMA_API void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute, bool pin_experts = false);
 
 // the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
 // 0 if dev does not lend its compute buffer

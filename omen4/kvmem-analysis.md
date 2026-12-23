@@ -41,7 +41,7 @@ KVMem 的 PolyStrata 集成把历史分成管理页。新问题触发时，可�
 
 ## 实机优先级
 
-1. **核实原始 3 tok/s 的时间去向。** 同一个提示词比较短上下文与 510K。先看实际模型架构、每设备 KV、专家缓存 MiB、借用量、加载模式、MM_ID 分配和 CPU 缺失数。使用两段稳定解码日志的 uploaded 差值除以步数，得到 MiB/token。再除以实测有效主机到设备带宽，估算单向复制时间。CPU、GPU、复制可以重叠，避免重复加总。20 tok/s 只有 50 ms/token，若仅专家复制就超过该预算，优先增加专家驻留或改变缺失分配。LoRA 涉及全部路由层或缓存为零时，调整 cpu-share 的收益可能很小。
+1. **核实原始 3 tok/s 的时间去向。** 用相同的 40,000 token 输入比较不同锁页上限，检查 GPU 层数、权重放置、MM_ID 分配和可用主存。以实测 CPU、GPU 和 PCIe 活动判断耗时。20 tok/s 对应每步 50 ms。
 2. **让热缓存路径只拆注意力。** 保留较大的 FFN 微批次以复用专家。各层得到 QSA 列表后先去重，装得下就用现有路径，超限时对查询组分段，复用组内掩码、原始位置和输出顺序。避免直接把全模型 -ub 固定到 8。对块长 4、预算 2,048 的单个 8 查询组，最坏 8 x (2,048 + 3) 行，按 256 对齐为 16,640 行。16,384 在本样本够用，不能保证其它输入。当前 V6 会检查整批，仅增加槽位到 16,640 不能开启分组执行。
 3. **减少跨设备同步。** 现有填充只要有未命中便会在层内同步，所有层共用暂存区。可先用双缓冲和设备事件保护暂存区与热槽，确保写入完成后注意力才读，前一组消费结束后才复用槽位。按连续范围打包，同时保留稀疏子块。记录每次复制大小、次数与等待时间。低命中时允许按测得代价保留 CPU 路径。
 4. **压缩索引布局。** 假设 10 个 QSA 层、2 个 KV 头、头宽 256、索引宽 128、块长 4、Q4_0，忽略对齐。510,000 个位置的 K/V 为 2,801.51 MiB，双份逐 token 索引为 700.38 MiB。若全部放在显卡，仅此两项约 3.42 GiB。分级后只算 16,640 个热槽的 K/V 约 91.4 MiB，完整历史仍占主存。索引先改为每 token 一个原始键、每块一个摘要，约可省 263 MiB。再用环形原始键时理论可省约 613 MiB，需另计环、元数据和检查点。保留旧格式回退，覆盖非整块删除、序列共享、历史重排、状态读写和 MTP 回滚。实际数值以 GGUF 元数据和各层放置为准。
@@ -49,19 +49,19 @@ KVMem 的 PolyStrata 集成把历史分成管理页。新问题触发时，可�
 
 ## Windows 实机对照
 
-在已有 V6 源码根目录执行，先停止占显存的服务。需要已配置 CUDA 12.x 和 sm_61 的 build-cuda。测试使用 llama-completion，保留适配器和采样器，排除 HTTP 与聊天模板。可加上 "-DPROMPT=D:/docs/sample.txt" 改用代表性输入，短上下文对照须留出生成空间。
+在最新源码根目录执行，先停止占显存的服务。需要已配置 CUDA 12.x 和 sm_61 的 build-cuda。测试使用 llama-completion，保留适配器和采样器，排除 HTTP 与聊天模板。可加上 "-DPROMPT=D:/docs/sample.txt" 改用代表性输入，短上下文对照须留出生成空间。
 
 ```powershell
 cmake --build build-cuda --config Release --parallel 3 --target llama-completion
 $model = '../Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf'
 $lora = '../Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf'
-cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;short;share0;pascal_off;tier" -DGENERATE=128 -DQSA_LOG_EVERY=16 -P omen4/compare.cmake
+cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=current;pascal_off;tier" -DCTX=1048576 -DDEPTH=40000 -DGENERATE=128 -DQSA_LOG_EVERY=16 -P omen4/compare.cmake
 ```
 
-current 为原生池化、510K、专家自动拟合和 CPU 分摊 0.4。short 仅请求 32K。share0 关 CPU 缺失分摊。pascal_off 禁用实验性 Pascal 行内核。tier 设每层热槽 8,192。自动拟合可能连带改变批次、加载模式和专家预算，先核对每组日志里的 common_moe_cache_fit，再固定关键变量复测。每组至少重复三次，交换顺序，查看 build-omen4-results/compare-*/rates.csv 和编号日志。要单独验证主存压力，在原服务器命令中只追加 -lm mmap 对照，观察硬错误、共享显存及上传速度。KVMem 的 STRATA_POLY_MIRROR 不控制 llama.cpp。
+current 使用原生池化、1M 容量和主存路由专家。pascal_off 禁用实验性 Pascal 行内核。tier 默认每层热槽 16,640。检查 stage=weights 和 stage=pin，比较 build-omen4-results/compare-*/rates.csv 和编号日志。
 
 ## 依据
 
 - [版本清单](https://github.com/kvmem/kvmem/blob/v0.20.poly2/backends/versions.json#L261)固定 PolyStrata v0.2.20-poly.13。已核对 KVMem 6b957db7 和 PolyStrata 7c055a76，逐个验证清单中 10 个补丁的校验值和应用后的 Git 树。
 - [页面选择与压力淘汰](https://github.com/kvmem/kvmem/blob/v0.20.poly2/backends/patches/polystrata-poly13-kvmem-core.patch#L972-L1024)、[QSA 集成](https://github.com/kvmem/kvmem/blob/v0.20.poly2/backends/patches/polystrata-poly13-qwen4-kvmem-dmtp.patch#L487)、[Q4_0 限制](https://github.com/kvmem/kvmem/blob/v0.20.poly2/backends/patches/polystrata-poly13-engine-runtime.patch#L713-L716)、[LoRA 限制](https://github.com/kvmem/kvmem/blob/v0.20.poly2/scripts/windows/start-backend.ps1#L149)、[分阶段时间](https://github.com/kvmem/kvmem/blob/v0.20.poly2/backends/patches/polystrata-poly13-prefill-kvmem-timing.patch#L224-L229)。
-- 本地对应位置为 [热槽填充和容量判断](../src/llama-memory-hybrid-idx.cpp)、[行列表分组](../src/models/qwen4exp.cpp)、[缓冲区借用](../src/llama-context.cpp)、[专家缓存](../src/llama-moe-cache.cpp)和[对照脚本](compare.cmake)。
+- 本地对应位置为 [热槽填充和容量判断](../src/llama-memory-hybrid-idx.cpp)、[行列表分组](../src/models/qwen4exp.cpp)、[上下文管理](../src/llama-context.cpp)、[权重注册](../src/llama-moe-cache.cpp)和[对照脚本](compare.cmake)。

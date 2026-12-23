@@ -35,10 +35,11 @@ struct llama_memory_params {
 // with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured
 struct llama_memory_bufs {
     explicit llama_memory_bufs(bool no_alloc) : no_alloc(no_alloc) {}
+    ~llama_memory_bufs();
 
     // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
     // returns the buffer, for logging
-    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name, const llama_model * pin_model = nullptr);
 
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
@@ -56,6 +57,10 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+
+private:
+    const llama_model * pin_owner = nullptr;
+    size_t pinned = 0;
 };
 
 enum llama_memory_status {

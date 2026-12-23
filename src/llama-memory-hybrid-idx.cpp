@@ -19,13 +19,78 @@
 // llama_memory_hybrid_idx
 //
 
+// Direct-mapped copies stay valid across device buffer changes. The host history is authoritative.
+struct llama_memory_hybrid_idx::qsa_warm {
+    ggml_backend_buffer_ptr buf;
+    std::vector<int32_t> tags;
+    uint64_t hits = 0, fills = 0;
+
+    // Keep adjacent rows together. A few misses can otherwise fault in the entire host page.
+    static constexpr size_t group = 256;
+    struct frequency {
+        uint32_t epoch = 0, count = 0;
+    };
+    std::vector<frequency> demand;
+    uint32_t lookups = 0;
+
+    uint32_t & score(int32_t id) {
+        auto & f = demand[id/group];
+        // Halve older counts every 65536 L1 misses.
+        const uint32_t epoch = lookups >> 16;
+        if (f.epoch != epoch) {
+            f.count >>= std::min<uint32_t>(epoch - f.epoch, 31);
+            f.epoch = epoch;
+        }
+        return f.count;
+    }
+
+    bool admit(int32_t id) {
+        const int32_t old = tags[id % tags.size()];
+        if (old < 0) {
+            return true;
+        }
+        const uint32_t previous = score(old);
+        return score(id) > previous + previous/4;
+    }
+
+    bool contains(int32_t id) const {
+        return tags[id % tags.size()] == id;
+    }
+
+    char * ptr(size_t i, bool value, size_t kb, size_t vb) const {
+        auto * base = static_cast<char *>(ggml_backend_buffer_get_base(buf.get()));
+        return base + (value ? tags.size()*kb + i*vb : i*kb);
+    }
+
+    void insert(int32_t id, const ggml_tensor * k, const ggml_tensor * v) {
+        const size_t i = id % tags.size();
+        const size_t kb = k->nb[1], vb = v->nb[1];
+        memcpy(ptr(i, false, kb, vb), static_cast<const char *>(k->data) + id*kb, kb);
+        memcpy(ptr(i, true,  kb, vb), static_cast<const char *>(v->data) + id*vb, vb);
+        tags[i] = id;
+        ++fills;
+    }
+};
+
 struct llama_memory_hybrid_idx::qsa_hot {
     ggml_tensor * k;
     ggml_tensor * v;
     ggml_backend_t backend = nullptr;
     char * staging = nullptr;
+    bool staging_pinned = false;
+    uint64_t pinned_upload_bytes = 0;
     ggml_backend_scatter_kv_rows_t scatter = nullptr;
     ggml_tensor * scratch = nullptr;
+    llama_kv_tier * tier = nullptr;
+    qsa_warm * warm = nullptr;
+    std::vector<int32_t> insertions;
+
+    const char * source(const ggml_tensor * t, int32_t id, bool value) const {
+        if (warm && warm->contains(id)) {
+            return warm->ptr(id % warm->tags.size(), value, k->nb[2], v->nb[2]);
+        }
+        return static_cast<const char *>(t->data) + id*t->nb[1];
+    }
 
     std::vector<int32_t> slot;
     std::vector<int32_t> cell;
@@ -34,7 +99,7 @@ struct llama_memory_hybrid_idx::qsa_hot {
     uint64_t hits = 0, misses = 0, evictions = 0, runs = 0, decode = 0;
     bool timing = false;
     uint64_t fills = 0, waits = 0;
-    uint64_t packed_rows = 0, uploads = 0, scatters = 0;
+    uint64_t packed_rows = 0, uploads = 0, scatters = 0, seeded = 0;
     int64_t prepare_us = 0, wait_us = 0;
 
     void invalidate(int32_t id) {
@@ -67,7 +132,7 @@ struct llama_memory_hybrid_idx::qsa_hot {
             dst += sizeof(target);
             for (const auto * cold : { cold_k, cold_v }) {
                 const size_t bytes = cold->nb[1];
-                memcpy(dst, static_cast<const char *>(cold->data) + cell[i]*bytes, bytes);
+                memcpy(dst, source(cold, cell[i], cold == cold_v), bytes);
                 dst += bytes;
             }
         }
@@ -85,6 +150,26 @@ struct llama_memory_hybrid_idx::qsa_hot {
             ++scatters;
         }
         packed_rows += count;
+        if (staging_pinned) {
+            pinned_upload_bytes += count*(k->nb[2] + v->nb[2]);
+        }
+    }
+
+    // CPU attention uses physical cell ids. Only a hot-cache miss needs the host page on GPU.
+    static bool fetch(ggml_tensor * dst, llama_kv_tier * tier, const qsa_hot * cache) {
+        const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
+        if (!tier->load(dst->src[1], dst->src[2], ids, ggml_nelements(dst), cache ? cache->slot.data() : nullptr,
+                cache && cache->warm ? &cache->warm->tags : nullptr)) {
+            std::fill_n(static_cast<int32_t *>(dst->data), ggml_nelements(dst), -1);
+            return false;
+        }
+        return true;
+    }
+
+    static void fetch_host(ggml_tensor * dst, int ith, int, void * data) {
+        if (!ith && fetch(dst, static_cast<llama_kv_tier *>(data), nullptr)) {
+            memcpy(dst->data, dst->src[0]->data, ggml_nbytes(dst));
+        }
     }
 
     static void fill(ggml_tensor * dst, int ith, int, void * data) {
@@ -92,6 +177,9 @@ struct llama_memory_hybrid_idx::qsa_hot {
             return;
         }
         auto & cache = *static_cast<qsa_hot *>(data);
+        if (cache.tier && !fetch(dst, cache.tier, &cache)) {
+            return;
+        }
         const int64_t start_us = cache.timing ? ggml_time_us() : 0;
         const auto * ids = static_cast<const int32_t *>(dst->src[0]->data);
         auto * out = static_cast<int32_t *>(dst->data);
@@ -114,6 +202,8 @@ struct llama_memory_hybrid_idx::qsa_hot {
 
         size_t start = 0, count = 0, packed = 0;
         bool contiguous = true;
+        bool from_warm = false;
+        cache.insertions.clear();
         auto flush = [&](bool last) {
             if (!count) {
                 return;
@@ -126,14 +216,21 @@ struct llama_memory_hybrid_idx::qsa_hot {
                 count = 0;
                 return;
             }
+            // With packing enabled, keep even a single pageable run on the pinned upload path.
+            const bool stage_run = contiguous && !from_warm && cache.staging_pinned && cache.scatter;
             auto copy = [&](ggml_tensor * hot, const ggml_tensor * cold, char * staging) {
                 const size_t bytes = hot->nb[2];
                 GGML_ASSERT(bytes == cold->nb[1] && slot.size() == (size_t) cold->ne[1]);
-                const auto * base = static_cast<const char *>(cold->data);
-                const auto * src = base + cell[start]*bytes;
-                if (!contiguous) {
+                const char * src;
+                if (contiguous) {
+                    src = cache.source(cold, cell[start], hot == cache.v);
+                    if (stage_run) {
+                        memcpy(staging + start*bytes, src, count*bytes);
+                        src = staging + start*bytes;
+                    }
+                } else {
                     for (size_t j = start; j < start + count; ++j) {
-                        memcpy(staging + j*bytes, base + cell[j]*bytes, bytes);
+                        memcpy(staging + j*bytes, cache.source(cold, cell[j], hot == cache.v), bytes);
                     }
                     src = staging + start*bytes;
                 }
@@ -141,6 +238,9 @@ struct llama_memory_hybrid_idx::qsa_hot {
             };
             copy(cache.k, dst->src[1], cache.staging);
             copy(cache.v, dst->src[2], cache.staging + ggml_nbytes(cache.k));
+            if (contiguous ? (from_warm || stage_run) : cache.staging_pinned) {
+                cache.pinned_upload_bytes += count*(cache.k->nb[2] + cache.v->nb[2]);
+            }
             cache.uploads += 2;
             count = 0;
         };
@@ -161,11 +261,24 @@ struct llama_memory_hybrid_idx::qsa_hot {
                     slot[cell[next]] = -1;
                     ++cache.evictions;
                 }
+                bool warm_hit = false;
+                if (cache.warm) {
+                    ++cache.warm->lookups;
+                    ++cache.warm->score(id);
+                    warm_hit = cache.warm->contains(id);
+                    if (warm_hit) {
+                        ++cache.warm->hits;
+                    } else {
+                        cache.insertions.push_back(id);
+                    }
+                }
                 if (!count || start + count != next) {
                     flush(false);
                     start = next;
                     contiguous = true;
-                } else if ((size_t) cell[start] + count != (size_t) id) {
+                    from_warm = warm_hit;
+                } else if ((size_t) cell[start] + count != (size_t) id || from_warm != warm_hit ||
+                           (warm_hit && id % cache.warm->tags.size() == 0)) {
                     contiguous = false;
                 }
                 ++count;
@@ -190,6 +303,12 @@ struct llama_memory_hybrid_idx::qsa_hot {
             ++cache.waits;
             if (cache.timing) {
                 cache.wait_us += ggml_time_us() - queued_us;
+            }
+            // A colliding insertion may replace a source still in use by the upload stream.
+            for (int32_t id : cache.insertions) {
+                if (cache.warm->admit(id)) {
+                    cache.warm->insert(id, dst->src[1], dst->src[2]);
+                }
             }
         }
         cache.prepare_us += queued_us - start_us;
@@ -283,55 +402,273 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return;
     }
 
-    const uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
-    std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
-    for (uint32_t il : get_mem_attn()->get_layer_ids()) {
-        auto * dev = model.dev_layer(il);
-        if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
+    uint32_t capacity = std::min(kv_size, hp.qsa_hot_rows);
+    auto * tier = get_mem_attn()->get_tier();
+    if (tier) {
+        std::map<ggml_backend_dev_t, size_t> row_bytes;
+        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+            if (hp.dsv4_compress_ratios[il]) {
+                row_bytes[model.dev_layer(il)] += ggml_row_size(type_k, hp.n_embd_k_gqa(il)) + ggml_row_size(type_v, hp.n_embd_v_gqa(il));
+            }
+        }
+        for (auto & [dev, bytes] : row_bytes) {
+            const auto it = std::find_if(model.devices.begin(), model.devices.end(), [target = dev](const llama_device & d) { return d.dev == target; });
+            tier->track(dev, bytes, it == model.devices.end() ? 0 : it->fit_target);
+        }
+        hot_model = &model;
+        capacity = tier->hot_rows(0, capacity, true);
+    }
+    allocate_hot(model, capacity, type_k, type_v);
+}
+
+void llama_memory_hybrid_idx::use_host_rows() {
+    hot_model = nullptr;
+    warm.clear();
+    pinned_stage.reset();
+    pinned_bytes = 0;
+    hot.clear();
+    hot_bufs.bufs.clear();
+    std::vector<char>().swap(hot_staging);
+}
+
+void llama_memory_hybrid_idx::defer_pinned(const char * reason) {
+    pinned_retry = pinned_delay;
+    pinned_delay = std::min(4096u, 2*pinned_delay);
+    LLAMA_LOG_WARN("QSA pinned: reason=%s retry_after_ubatches=%u, using pageable host memory\n", reason, pinned_retry);
+}
+
+void llama_memory_hybrid_idx::update_pinned(size_t budget) {
+    if (!budget) {
+        if (pinned_bytes) {
+            LLAMA_LOG_INFO("QSA pinned: releasing %.2f MiB under host memory pressure\n", pinned_bytes/1048576.0);
+        }
+        warm.clear();
+        pinned_stage.reset();
+        pinned_bytes = 0;
+    } else if (!pinned_bytes && !hot.empty() && !pinned_unavailable) {
+        // Use one host buffer type. Only that device's layers use it.
+        auto * dev = hot_model->dev_layer(hot.begin()->first);
+        auto * buft = ggml_backend_dev_host_buffer_type(dev);
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        const char * disabled = std::getenv("GGML_CUDA_NO_PINNED");
+        if (reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && disabled && std::atoi(disabled)) {
+            pinned_unavailable = true;
+            LLAMA_LOG_INFO("QSA pinned: reason=GGML_CUDA_NO_PINNED\n");
+            return;
+        }
+        if (!buft || buft == ggml_backend_cpu_buffer_type()) {
+            pinned_unavailable = true;
+            LLAMA_LOG_INFO("QSA pinned: reason=unsupported device=%s\n", ggml_backend_dev_name(dev));
+            return;
+        }
+        const char * failure = nullptr;
+        auto allocate = [&](size_t n) {
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, n));
+            if (!buf || ggml_backend_buffer_get_type(buf.get()) != buft) {
+                failure = buf ? "pageable_fallback" : "allocation_failed";
+                buf.reset();
+            }
+            return buf;
+        };
+        const size_t stage = hot_staging_size();
+        if (stage <= budget/2) {
+            pinned_stage = allocate(stage);
+            if (pinned_stage) {
+                pinned_bytes = stage;
+            }
+        }
+        const size_t per_layer = (budget - pinned_bytes)/hot.size();
+        for (auto & [il, layer] : hot) {
+            if (hot_model->dev_layer(il) != dev) {
+                continue;
+            }
+            const size_t row = layer->k->nb[2] + layer->v->nb[2];
+            const size_t count = std::min(per_layer/row, layer->slot.size())/qsa_warm::group*qsa_warm::group;
+            if (!count) {
+                continue;
+            }
+            auto cache = std::make_unique<qsa_warm>();
+            cache->buf = allocate(count*row);
+            if (!cache->buf) {
+                break;
+            }
+            cache->tags.resize(count, -1);
+            cache->demand.resize((layer->slot.size() + qsa_warm::group - 1)/qsa_warm::group);
+            pinned_bytes += count*row;
+            warm[il] = std::move(cache);
+        }
+        if (!pinned_bytes) {
+            defer_pinned(failure ? failure : "budget_too_small");
+        } else {
+            pinned_delay = 256;
+            LLAMA_LOG_INFO("QSA pinned: allocated=%.2f MiB layers=%zu stage=%.2f MiB buffer=%s status=%s\n", pinned_bytes/1048576.0,
+                    warm.size(), pinned_stage ? stage/1048576.0 : 0.0, ggml_backend_buft_name(buft), failure ? failure : "ok");
+        }
+    }
+    const bool use_pinned_stage = pinned_stage && ggml_backend_buffer_get_size(pinned_stage.get()) >= hot_staging_size();
+    for (auto & [il, cache] : hot) {
+        const auto it = warm.find(il);
+        cache->warm = it == warm.end() ? nullptr : it->second.get();
+        if (cache->warm) {
+            cache->insertions.reserve(cache->cell.size());
+        }
+        cache->staging = use_pinned_stage ? static_cast<char *>(ggml_backend_buffer_get_base(pinned_stage.get())) : hot_staging.data();
+        cache->staging_pinned = use_pinned_stage;
+    }
+}
+
+// After a resize all device slots are empty. Seed a bounded subset without any disk reads.
+void llama_memory_hybrid_idx::seed_hot() {
+    for (auto & [il, cache] : hot) {
+        auto * l2 = cache->warm;
+        const auto * recent = cache->tier->recent(il);
+        if (!recent) {
             continue;
         }
-        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
-        if (!ctx) {
-            throw std::runtime_error("failed to create QSA hot cache context");
-        }
-        auto & layer = hot[il];
-        layer = std::make_unique<qsa_hot>();
-        layer->timing = hp.qsa_log_every != 0;
-        layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
-        layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
-        ggml_format_name(layer->k, "cache_hot_k_l%u", il);
-        ggml_format_name(layer->v, "cache_hot_v_l%u", il);
-        constexpr size_t pack_limit = 4*1024*1024;
-        if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
-            auto * reg = ggml_backend_dev_backend_reg(dev);
-            if (reg) {
-                layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+        const size_t kb = cache->k->nb[2], vb = cache->v->nb[2];
+        const size_t limit = std::min<size_t>(cache->cell.size()/4, 2048);
+        auto * k = cache->staging;
+        auto * v = k + ggml_nbytes(cache->k);
+        size_t n = 0;
+        for (int32_t id : recent->ids) {
+            if (n == limit) {
+                break;
             }
-            if (layer->scatter) {
-                auto *& buf = scratch[dev];
-                if (!buf) {
-                    buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
-                    ggml_set_name(buf, "cache_hot_pack");
+            if (id < 0 || cache->slot[id] >= 0) {
+                continue;
+            }
+            if (!l2 || !l2->contains(id)) {
+                if (!cache->tier->resident(*recent, id)) {
+                    continue;
                 }
-                layer->scratch = buf;
+                if (l2) {
+                    l2->insert(id, recent->k, recent->v);
+                }
+            }
+            memcpy(k + n*kb, cache->source(recent->k, id, false), kb);
+            memcpy(v + n*vb, cache->source(recent->v, id, true), vb);
+            cache->cell[n] = id;
+            cache->slot[id] = (int32_t) n++;
+        }
+        if (n) {
+            ggml_backend_tensor_set(cache->k, k, 0, n*kb);
+            ggml_backend_tensor_set(cache->v, v, 0, n*vb);
+            cache->next = n;
+            cache->seeded += n;
+        }
+    }
+}
+
+bool llama_memory_hybrid_idx::rebalance_hot(ggml_backend_sched_t sched) {
+    if (!hot_model) {
+        return false;
+    }
+    auto * kv = get_mem_attn();
+    const uint32_t current = hot.empty() ? 0 : (uint32_t) hot.begin()->second->k->ne[2];
+    const uint32_t requested = std::min(kv->get_size(), hot_model->hparams.qsa_hot_rows);
+    const uint32_t target = kv->get_tier()->hot_rows(current, requested, false);
+    if (pinned_retry) {
+        --pinned_retry;
+    }
+    const size_t budget = pinned_unavailable || pinned_retry ? 0 : kv->get_tier()->pinned_budget(pinned_bytes, target > 0);
+    auto refresh_pinned = [&]() {
+        try {
+            update_pinned(budget);
+        } catch (const std::bad_alloc &) {
+            update_pinned(0);
+            defer_pinned("host_allocation_failed");
+        }
+    };
+    if (target == current) {
+        if (budget != pinned_bytes && (!budget || current)) {
+            refresh_pinned();
+        }
+        return false;
+    }
+
+    // No graph may still read the old slots. The caller invalidates graph reuse.
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    log_hot_stats();
+    hot.clear();
+    hot_bufs.bufs.clear();
+    std::vector<char>().swap(hot_staging);
+    allocate_hot(*hot_model, target, kv->type_k(), kv->type_v());
+    if (hot_model) {
+        refresh_pinned();
+        if (target > current) {
+            seed_hot();
+        }
+    }
+    return true;
+}
+
+void llama_memory_hybrid_idx::allocate_hot(const llama_model & model, uint32_t capacity, ggml_type type_k, ggml_type type_v) {
+    if (!capacity) {
+        LLAMA_LOG_WARN("QSA tier: insufficient VRAM for hot rows, using host row attention\n");
+        return;
+    }
+    const auto & hp = model.hparams;
+    const uint32_t kv_size = get_mem_attn()->get_size();
+    const bool no_alloc = hot_bufs.no_alloc;
+    auto * tier = get_mem_attn()->get_tier();
+    try {
+        std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
+        for (uint32_t il : get_mem_attn()->get_layer_ids()) {
+            auto * dev = model.dev_layer(il);
+            if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
+                continue;
+            }
+            ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+            if (!ctx) {
+                throw std::runtime_error("failed to create QSA hot cache context");
+            }
+            auto & layer = hot[il];
+            layer = std::make_unique<qsa_hot>();
+            layer->tier = tier;
+            layer->timing = hp.qsa_log_every != 0;
+            layer->k = ggml_new_tensor_3d(ctx.get(), type_k, hp.n_embd_head_k(il), hp.n_head_kv(il), capacity);
+            layer->v = ggml_new_tensor_3d(ctx.get(), type_v, hp.n_embd_head_v(il), hp.n_head_kv(il), capacity);
+            ggml_format_name(layer->k, "cache_hot_k_l%u", il);
+            ggml_format_name(layer->v, "cache_hot_v_l%u", il);
+            constexpr size_t pack_limit = 4*1024*1024;
+            if (hp.qsa_hot_pack && layer->k->nb[2] % 4 == 0 && layer->v->nb[2] % 4 == 0 && layer->record_size() <= pack_limit) {
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                if (reg) {
+                    layer->scatter = (ggml_backend_scatter_kv_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_scatter_kv_rows");
+                }
+                if (layer->scatter) {
+                    auto *& buf = scratch[dev];
+                    if (!buf) {
+                        buf = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, pack_limit);
+                        ggml_set_name(buf, "cache_hot_pack");
+                    }
+                    layer->scratch = buf;
+                }
+            }
+            hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
+            if (!no_alloc) {
+                layer->slot.resize(kv_size, -1);
+                layer->cell.resize(capacity, -1);
+                layer->pinned.resize(capacity);
+            }
+            LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
+                    ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
+        }
+        if (hot.empty()) {
+            LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
+        } else if (!no_alloc) {
+            hot_staging.resize(hot_staging_size());
+            for (auto & entry : hot) {
+                entry.second->staging = hot_staging.data();
             }
         }
-        hot_bufs.emplace(std::move(ctx), ggml_backend_dev_buffer_type(dev), "QSA hot KV");
-        if (!no_alloc) {
-            layer->slot.resize(kv_size, -1);
-            layer->cell.resize(capacity, -1);
-            layer->pinned.resize(capacity);
+    } catch (const std::exception & e) {
+        if (!tier) {
+            throw;
         }
-        LLAMA_LOG_INFO("%s: QSA hot layer %u on %s, %u rows, %.2f MiB, %u history rows on CPU, pack=%d\n", __func__, il,
-                ggml_backend_dev_name(dev), capacity, (ggml_nbytes(layer->k) + ggml_nbytes(layer->v))/1048576.0, kv_size, layer->scatter != nullptr);
-    }
-    if (hot.empty()) {
-        LLAMA_LOG_WARN("%s: no QSA layers assigned to a GPU, using host KV\n", __func__);
-    } else if (!no_alloc) {
-        hot_staging.resize(hot_staging_size());
-        for (auto & entry : hot) {
-            entry.second->staging = hot_staging.data();
-        }
+        use_host_rows();
+        LLAMA_LOG_WARN("QSA tier: %s, using host row attention\n", e.what());
     }
 }
 
@@ -431,6 +768,12 @@ void llama_memory_hybrid_idx::clear(bool data) {
             ggml_backend_buffer_clear(entry.second.get(), 0);
         }
         std::fill(hot_staging.begin(), hot_staging.end(), 0);
+        if (pinned_stage) {
+            ggml_backend_buffer_clear(pinned_stage.get(), 0);
+        }
+        for (auto & entry : warm) {
+            ggml_backend_buffer_clear(entry.second->buf.get(), 0);
+        }
     }
 
     if (mem_idx) {
@@ -444,6 +787,14 @@ void llama_memory_hybrid_idx::clear(bool data) {
 void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0) {
     for (auto & entry : hot) {
         entry.second->reset();
+    }
+    for (auto & entry : warm) {
+        auto & cache = *entry.second;
+        std::fill(cache.tags.begin(), cache.tags.end(), -1);
+        std::fill(cache.demand.begin(), cache.demand.end(), qsa_warm::frequency{});
+    }
+    if (auto * tier = get_mem_attn()->get_tier()) {
+        tier->forget_selection();
     }
     p0 = std::max<llama_pos>(p0, 0);
 
@@ -534,12 +885,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     for (auto & [buft, size] : hot_bufs.memory_breakdown()) {
         mb[buft] += size;
     }
+    if (pinned_bytes) {
+        mb[ggml_backend_cpu_buffer_type()] += pinned_bytes;
+        for (const auto & entry : warm) {
+            mb[ggml_backend_cpu_buffer_type()] += sizeof(int32_t)*entry.second->tags.capacity() +
+                    sizeof(qsa_warm::frequency)*entry.second->demand.capacity();
+        }
+    }
     if (!hot.empty()) {
         mb[ggml_backend_cpu_buffer_type()] += hot_staging_size();
     }
     for (auto & entry : hot) {
         const size_t capacity = entry.second->k->ne[2];
-        mb[ggml_backend_cpu_buffer_type()] += sizeof(int32_t)*(capacity + get_mem_attn()->get_size()) + capacity;
+        mb[ggml_backend_cpu_buffer_type()] += sizeof(int32_t)*(capacity + get_mem_attn()->get_size() + entry.second->insertions.capacity()) + capacity;
     }
 
     if (mem_idx) {
@@ -684,6 +1042,20 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 }
 
 void llama_memory_hybrid_idx::log_hot_stats() const {
+    if (auto * tier = get_mem_attn()->get_tier()) {
+        tier->log();
+        uint64_t hits = 0, fills = 0, seeded = 0, pinned_upload = 0;
+        for (const auto & entry : warm) {
+            hits += entry.second->hits;
+            fills += entry.second->fills;
+        }
+        for (const auto & entry : hot) {
+            seeded += entry.second->seeded;
+            pinned_upload += entry.second->pinned_upload_bytes;
+        }
+        LLAMA_LOG_INFO("QSA pinned total: pinned_bytes=%zu l2_hits=%" PRIu64 " l2_fills=%" PRIu64 " seeded_rows=%" PRIu64 " pinned_upload_bytes=%" PRIu64 "\n",
+                pinned_bytes, hits, fills, seeded, pinned_upload);
+    }
     if (hot.empty()) {
         return;
     }
@@ -972,6 +1344,15 @@ bool llama_memory_hybrid_idx_context::apply() {
                 entry.second->invalidate(id);
             }
         }
+        for (auto & entry : mem->warm) {
+            auto & tags = entry.second->tags;
+            for (uint32_t id : sinfos_kpool[i_cur].idxs[0]) {
+                auto & tag = tags[id % tags.size()];
+                if (tag == (int32_t) id) {
+                    tag = -1;
+                }
+            }
+        }
         mem->kpool_layout_update();
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
@@ -1057,9 +1438,15 @@ void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_
             fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity, max_queries);
 }
 
+bool llama_memory_hybrid_idx_context::finish_tier() const {
+    auto * tier = mem->get_mem_attn()->get_tier();
+    return !tier || tier->finish();
+}
+
 uint32_t llama_memory_hybrid_idx_context::qsa_prompt_group() const {
     const auto & hp = mem->hparams_idx;
-    if (!hp.qsa_hot_split || mem->hot.empty() || hp.qsa_hot_rows >= mem->get_mem_attn()->get_size()) {
+    const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
+    if (!hp.qsa_hot_split || !capacity || capacity >= mem->get_mem_attn()->get_size()) {
         return 8;
     }
     const int64_t block = hp.indexer_kpool;
@@ -1069,7 +1456,7 @@ uint32_t llama_memory_hybrid_idx_context::qsa_prompt_group() const {
         const int64_t slots = hp.qsa_compact_rows ?
                 GGML_PAD(std::min(pools, n*picks)*block + n*(block - 1), 256) :
                 n*GGML_PAD(picks*block + block - 1, 256);
-        if (slots <= hp.qsa_hot_rows) {
+        if (slots <= capacity) {
             return n;
         }
     }
@@ -1093,15 +1480,26 @@ int64_t llama_memory_hybrid_idx_context::qsa_chunk_groups(int32_t il, const ggml
 
 ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
         ggml_tensor * k_write, ggml_tensor * v_write, ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& rows) const {
+    auto host_attention = [&]() {
+        auto * tier = mem->get_mem_attn()->get_tier();
+        if (tier && rows) {
+            ggml_tensor * args[] = { rows, k_write, v_write };
+            rows = ggml_custom_4d(g.ctx0, GGML_TYPE_I32, rows->ne[0], rows->ne[1], 1, 1, args, 3,
+                    llama_memory_hybrid_idx::qsa_hot::fetch_host, 1, tier);
+            ggml_backend_sched_set_tensor_backend(g.sched, rows, g.backend_cpu);
+            g.cb(rows, "qsa_host_rows", il);
+        }
+        return g.backend_cpu;
+    };
     const auto it = mem->hot.find(il);
     if (!rows || it == mem->hot.end()) {
-        return g.backend_cpu;
+        return host_attention();
     }
 
     auto & cache = *it->second;
     // Use the reserved context size so the prompt graph does not change as the history grows.
     if (std::min<int64_t>(ggml_nelements(rows), mem->get_mem_attn()->get_size()) > cache.k->ne[2]) {
-        return g.backend_cpu;
+        return host_attention();
     }
 
     cache.backend = nullptr;
@@ -1113,7 +1511,7 @@ ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_cont
         }
     }
     if (!cache.backend) {
-        return g.backend_cpu;
+        return host_attention();
     }
 
     // The writes are dependencies. The attention consumes the new list on the same backend stream as the fills.

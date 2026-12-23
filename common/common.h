@@ -628,6 +628,8 @@ struct common_params {
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_pin_experts     = false; // register mapped host weights without a device cache
+    size_t moe_fit_host_compute = 0;   // RAM needed after expert registration
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
     // parameters set by the user, which moe_cache_fit keeps

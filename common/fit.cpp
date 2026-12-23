@@ -85,6 +85,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
     ret.back().model_lazy = llama_model_lazy_size(model);
+    ret.back().moe_cache_supported = llama_model_supports_moe_cache(model);
     for (size_t i = 0; i < nd; i++) {
         ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
         ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
@@ -100,6 +101,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
+            if (mb.budget.enabled) {
+                ret.back().mb.budget = mb.budget;
+            }
+            ret.back().mb.context_spillable += mb.context_spillable;
+            ret.back().mb.pin_reserve = std::max(ret.back().mb.pin_reserve, mb.pin_reserve);
             continue;
         }
 
@@ -266,6 +272,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
         ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].context_spillable = impl[i].mb.context_spillable;
+        ret[i].budget = impl[i].mb.budget;
+        ret[i].moe_cache_supported = impl[i].moe_cache_supported;
+        ret[i].pin_reserve = impl[i].mb.pin_reserve;
         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
         ret[i].moe_borrow = impl[i].moe_borrow;
         ret[i].compute_shareable = impl[i].compute_shareable;
@@ -390,7 +400,8 @@ static void common_params_fit_impl(
         margins.push_back(margins_s[0]);
     } else {
         for (size_t id = 0; id < nd; id++) {
-            margins.push_back(margins_s[id]);
+            const auto & budget = dmds_full.back().mb.budget;
+            margins.push_back(ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_GPU ? budget.device_margin(margins_s[id]) : margins_s[id]);
         }
     }
 

@@ -370,6 +370,7 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_moe_host> moe_host;
 
     uint32_t qsa_log_countdown = 0;
     bool qsa_log_single = false;

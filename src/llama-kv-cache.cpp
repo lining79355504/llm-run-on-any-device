@@ -161,6 +161,7 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+    ggml_context_ptr tier_ctx;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -224,7 +225,15 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        const bool can_page = qsa_host && hparams.qsa_disk && !is_mla && !other && !getenv("LLAMA_KV_ROWS_DISABLE");
+        const bool paged = can_page && !no_alloc;
+        if (can_page && (type_k == GGML_TYPE_F32 || type_v == GGML_TYPE_F32)) {
+            throw std::invalid_argument("QSA disk tier requires KV types without a full-cache F32 cast");
+        }
+        if (paged && !tier_ctx) {
+            tier_ctx.reset(ggml_init({ 4*n_layer*ggml_tensor_overhead(), nullptr, true }));
+        }
+        ggml_context * ctx = paged ? tier_ctx.get() : ctx_for_buft(buft);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -234,6 +243,9 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        if (can_page) {
+            paged_bytes += ggml_nbytes(k) + ggml_nbytes(v);
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -275,9 +287,21 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    if (tier_ctx) {
+        tier = std::make_unique<llama_kv_tier>(tier_ctx.get(), hparams);
+        auto buf = tier->bind(tier_ctx.get());
+        tier_buf = buf.get();
+        for (const auto & layer : layers) {
+            if (layer.k && layer.k->buffer == tier_buf) {
+                tier->remember_layer(layer.il, layer.k, layer.v);
+            }
+        }
+        ctxs_bufs.bufs.emplace_back(std::move(tier_ctx), std::move(buf));
+    }
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache", offload ? &model : nullptr);
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
@@ -285,6 +309,15 @@ llama_kv_cache::llama_kv_cache(
     {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
+
+        if (model.arch == LLM_ARCH_QWEN4EXP && std::strcmp(name_tag, "idx_") == 0 && !layers.empty()) {
+            // The index layers share the position, shift, extension and sequence arrays.
+            const size_t cell_bytes = 2*sizeof(llama_pos) + sizeof(llama_kv_cell_ext) + sizeof(llama_kv_cells::seq_set_t);
+            LLAMA_LOG_INFO("QSA index: layers=%zu streams=%u cells=%u head_size=%u block=%u type=%s row_bytes=%zu tensor_mib=%.3f cell_arrays_mib=%.3f mode=%s\n",
+                    layers.size(), n_stream, kv_size, hparams.indexer_head_size, hparams.indexer_kpool,
+                    ggml_type_name(type_k), layers.front().k->nb[1], memory_size_k / 1048576.0,
+                    cell_bytes*kv_size*n_stream / 1048576.0, no_alloc ? "estimate" : "allocated");
+        }
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
@@ -429,9 +462,14 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (tier) {
+        tier->clear();
+    }
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            if (buf.get() != tier_buf) {
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
         }
     }
 }
@@ -2588,6 +2626,29 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
 
+    auto write_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
+        if (tier && t->buffer == tier_buf) {
+            using mode = llama_io_write_i::tensor_mode;
+            if (io.mode() == mode::direct) {
+                while (bytes) {
+                    const size_t n = std::min<size_t>(bytes, 1024*1024);
+                    tier->access(t, offset, n, false);
+                    io.write(static_cast<const char *>(t->data) + offset, n);
+                    tier->trim();
+                    offset += n;
+                    bytes -= n;
+                }
+                return;
+            }
+            if (io.mode() == mode::expose) {
+                tier->expose();
+            } else if (io.mode() == mode::deferred) {
+                tier->access(t, offset, bytes, false);
+            }
+        }
+        io.write_tensor(t, offset, bytes);
+    };
+
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
@@ -2609,7 +2670,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            write_rows(k, range.first * k_size_row, buf_size);
         }
     }
 
@@ -2636,7 +2697,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             for (const auto & range : cr.data) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                write_rows(v, range.first * v_size_row, buf_size);
             }
         }
     } else {
@@ -2912,6 +2973,24 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    auto read_rows = [&](ggml_tensor * t, size_t offset, size_t bytes) {
+        if (tier && t->buffer == tier_buf) {
+            if (io.direct()) {
+                while (bytes) {
+                    const size_t n = std::min<size_t>(bytes, 1024*1024);
+                    tier->access(t, offset, n, true);
+                    io.read(static_cast<char *>(t->data) + offset, n);
+                    tier->trim();
+                    offset += n;
+                    bytes -= n;
+                }
+                return;
+            }
+            tier->access(t, offset, bytes, true);
+        }
+        io.read_tensor(t, offset, bytes);
+    };
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -2939,7 +3018,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            read_rows(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
         }
     }
 
@@ -2973,7 +3052,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             for (const auto & r : runs) {
-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                read_rows(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
             }
         }
     } else {
@@ -3070,6 +3149,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const auto & cells = v_cells[strm];
 
+    if (tier && !tier->begin(sinfo.idxs[0], false)) {
+        return;
+    }
     const uint32_t cell_count = sinfo.size();
 
     const bool is_contiguous = sinfo.is_contiguous();
@@ -3196,6 +3278,11 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    if (auto * tier = kv->get_tier()) {
+        if (!tier->begin(sinfos[i_cur].idxs[0])) {
+            return false;
+        }
+    }
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);

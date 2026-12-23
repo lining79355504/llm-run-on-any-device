@@ -101,12 +101,41 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             throw std::invalid_argument("LLAMA_QSA_COMPACT_ROWS must be 0 or 1");
         }
         hparams.qsa_compact_rows = compact != 0;
-        const uint32_t split = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_LORA_SPLIT", 1);
-        if (split > 1) {
-            throw std::invalid_argument("LLAMA_MOE_CACHE_LORA_SPLIT must be 0 or 1");
+        const uint32_t disk = qwen4exp_retrieval_param("LLAMA_KV_DISK_ENABLE");
+        if (disk > 1) {
+            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE must be 0 or 1");
         }
-        hparams.moe_cache_lora_split = split != 0;
-        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS");
+        const uint32_t manage = qwen4exp_retrieval_param("LLAMA_MEMORY_BUDGET", 1);
+        if (manage > 1) {
+            throw std::invalid_argument("LLAMA_MEMORY_BUDGET must be 0 or 1");
+        }
+        hparams.budget.enabled = manage != 0;
+        if (manage) {
+            auto & budget = hparams.budget;
+            budget.gpu_pin_explicit = std::getenv("LLAMA_GPU_PINNED_MIB") != nullptr;
+            budget.moe_pin_max_mib = qwen4exp_retrieval_param(budget.gpu_pin_explicit ? "LLAMA_GPU_PINNED_MIB" : "LLAMA_MOE_PIN_MAX_MIB", 18432);
+        }
+        hparams.qsa_disk = disk && hparams.indexer_kpool;
+        if (hparams.qsa_disk) {
+            hparams.qsa_disk_batch_kib   = qwen4exp_retrieval_param("LLAMA_KV_DISK_BATCH_KIB", 256);
+            hparams.qsa_disk_queue_depth = qwen4exp_retrieval_param("LLAMA_KV_DISK_QUEUE_DEPTH", 4);
+            const uint32_t mapped = qwen4exp_retrieval_param("LLAMA_KV_DISK_MMAP", 0);
+            if (hparams.qsa_disk_batch_kib > 4096 || !hparams.qsa_disk_queue_depth || hparams.qsa_disk_queue_depth > 16 || mapped > 1) {
+                throw std::invalid_argument("LLAMA_KV_DISK_BATCH_KIB must be 0..4096, LLAMA_KV_DISK_QUEUE_DEPTH 1..16 and LLAMA_KV_DISK_MMAP 0 or 1");
+            }
+            hparams.qsa_disk_mmap = mapped != 0;
+            hparams.budget.ram_reserve_mib  = qwen4exp_retrieval_param("LLAMA_KV_DISK_RAM_RESERVE_MIB", 4096);
+            hparams.budget.vram_reserve_mib = qwen4exp_retrieval_param("LLAMA_KV_DISK_VRAM_RESERVE_MIB", 512);
+            hparams.budget.ram_limit_mib    = qwen4exp_retrieval_param("LLAMA_KV_DISK_CACHE_MIB");
+            hparams.qsa_prefetch_mib_s      = qwen4exp_retrieval_param("LLAMA_KV_PREFETCH_MIB_S", 32);
+            hparams.budget.pinned_mib       = qwen4exp_retrieval_param("LLAMA_KV_PINNED_MIB", 32);
+            hparams.budget.moe_guard_mib    = qwen4exp_retrieval_param("LLAMA_KV_MOE_GUARD_MIB", 512);
+            hparams.budget.fit_kv_mib       = qwen4exp_retrieval_param("LLAMA_MOE_CACHE_FIT_KV_MIB", 1024);
+        }
+        hparams.qsa_hot_rows = qwen4exp_retrieval_param("LLAMA_QSA_HOT_ROWS", hparams.qsa_disk ? 16640 : 0);
+        if (hparams.qsa_disk && !hparams.qsa_hot_rows) {
+            throw std::invalid_argument("LLAMA_KV_DISK_ENABLE requires positive LLAMA_QSA_HOT_ROWS or leave it unset");
+        }
         if (hparams.qsa_hot_rows && (!hparams.indexer_kpool || hparams.qsa_hot_rows % 256 || hparams.qsa_hot_rows > INT32_MAX)) {
             throw std::invalid_argument("LLAMA_QSA_HOT_ROWS requires QSA and a multiple of 256 within int32 range");
         }
