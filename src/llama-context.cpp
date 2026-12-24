@@ -11,6 +11,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stats.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -478,6 +479,12 @@ llama_context::llama_context(
 
         if (cparams.moe_random_routing && hparams.n_expert > 0) {
             LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
+            if (hparams.moe_stats_every && !model.no_alloc()) {
+                LLAMA_LOG_WARN("MoE routes: disabled by LLAMA_MOE_RANDOM_ROUTING\n");
+            }
+        } else if (hparams.moe_stats_every && hparams.n_expert && !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            moe_stats = std::make_unique<llama_moe_stats>(hparams.n_layer(), hparams.n_expert,
+                    hparams.moe_stats_every, hparams.moe_stats_top, hparams.moe_stats_full);
         }
     }
 
@@ -749,6 +756,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    moe_stats_flush();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1313,6 +1321,10 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+
+    if (moe_stats) {
+        moe_stats->collect();
+    }
 
     if (qsa_log_pending) {
         static_cast<const llama_memory_hybrid_idx *>(memory.get())->log_hot_stats();
@@ -2924,6 +2936,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // A batch without logits may have queued reads since the last synchronize().
+        if (moe_stats && moe_stats->pending()) {
+            ggml_backend_sched_synchronize(sched.get());
+            moe_stats->collect();
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -2955,6 +2972,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
+        }
+
+        if (moe_stats && !res->t_moe_routes.empty()) {
+            moe_stats->queue(sched.get(), res->t_moe_routes, batch_inp, ubatch);
         }
 
         // plot the computation graph in dot format (for debugging purposes)
@@ -4790,6 +4811,25 @@ llama_perf_context_data llama_context::perf_get_data() const {
     data.n_reallocs_diff = n_reallocs_diff;
 
     return data;
+}
+
+void llama_context::moe_stats_flush() {
+    if (moe_stats) {
+        if (moe_stats->pending()) {
+            synchronize();
+        }
+        moe_stats->flush();
+    }
+}
+
+bool llama_moe_stats_enabled(const llama_context * ctx) {
+    return ctx && ctx->moe_stats_enabled();
+}
+
+void llama_moe_stats_flush(llama_context * ctx) {
+    if (ctx) {
+        ctx->moe_stats_flush();
+    }
 }
 
 void llama_context::perf_reset() {

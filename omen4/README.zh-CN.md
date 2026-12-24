@@ -10,7 +10,7 @@
 
 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
 
-在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。已有仓库用 `git pull --ff-only origin master` 更新。V12 使用当前分支的源码，历史补丁和旧 ZIP 仅供回溯。
+在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。已有仓库用 `git pull --ff-only origin master` 更新。V13 使用当前分支的源码，历史补丁和旧 ZIP 仅供回溯。
 
 ```powershell
 cmake --version
@@ -92,6 +92,65 @@ $result.timings
 ```
 
 用 Ctrl+C 停止服务。首次排查时可将 `$ctx` 改为 `32768`，重新执行 `& $server` 开头的整条命令。调整环境变量后也要重启。需要局域网访问时可改为 `--host 0.0.0.0`，同时设置访问控制并限制防火墙的来源地址。示例默认只监听本机。
+
+### V13 找出每层的热门路由专家
+
+先按第 1 节重新编译。统计默认关闭。沿用第 2 节的模型路径、环境和启动参数时，只需在启动前设置以下三个变量，并把命令末尾的 `2>&1 | Tee-Object ...` 换成 `--log-file .\omen-v13.log --log-colors off`。下面的完整示例使用 `-b 2048 -ub 512` 复现实机的大批次条件，显存紧张时可沿用自己的批次大小。
+
+```powershell
+$env:LLAMA_MOE_STATS_EVERY = '4096'
+$env:LLAMA_MOE_STATS_TOP = '16'
+$env:LLAMA_MOE_STATS_FULL = '1'
+
+& $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
+  -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
+  -t 4 -c $ctx -b 2048 -ub 512 -np 1 --host 127.0.0.1 --port 11435 `
+  --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 `
+  --log-file .\omen-v13.log --log-colors off
+```
+
+**建议先采集一份真实的 40,000 token 输入。** 保持 `-np 1`，关闭推测解码，使用新上下文，避免复用前缀。不同类型的任务分开启动并换日志文件名。每个上下文的所有请求和槽位共用一套累计计数。服务端区分预填与解码，同一批中两者混合时仍按每个 token 归类。预热、启动探测、共享专家和 MTP 额外层不计入。复用的 KV 不产生新的路由，重新计算或推测验证可能增加计数。启用 `LLAMA_MOE_RANDOM_ROUTING` 会停用统计。
+
+**读日志。** `MoE routes` 标识上下文、累计快照编号、阶段和处理的 token 数。`MoE hot` 每层一行。下面是随机合成权重的预填示例，截取了前两个名次。
+
+```text
+MoE routes: ctx=1 snap=10 phase=prefill tokens=40000 layers=40 experts=256 full=1
+MoE hot: ctx=1 snap=10 phase=prefill layer=0 rows=40000 picks=320000 invalid=0 active=256 top8=7.71% top16=13.96% top32=24.98% n50=78 n80=155 n90=191 top=10:3656,83:3346,...
+```
+
+- 专家用 `(layer, expert_id)` 唯一标识，两项从 0 开始。`10:3656` 表示第 0 层的 10 号专家被选中 3,656 次。次数相同按 ID 从小到大排。`active` 为出现过的专家数。`MoE counts` 按 ID 顺序输出所有计数，含 0 次。
+- `rows` 是该层实际执行路由的行数。每行选 8 个专家时应有 `picks = rows * 8`、`invalid=0`。末层可能只处理需要输出的行。普通服务端生成的第一个词来自预填末尾，生成 128 个词时常见 127 步解码。
+- `top8/16/32` 表示排名前 8、16、32 名合计占该层所有选择次数的比例。`n50/80/90` 为覆盖 50%、80%、90% 的选择至少需要的专家数。若 256 个专家频次完全相等，三档覆盖率分别为 3.125%、6.25%、12.5%，`n80=205`。短样本按频次排序会抬高头部占比，应同时看 `rows` 和后续窗口的表现。
+
+**导出报表。** 等任务结束后在仓库根目录运行。分析脚本仅用 Python 3 标准库，支持 UTF-8 和带 BOM 的 UTF-16 日志。默认读取第一个 `ctx`，可追加 `--ctx 2` 或 `--out .\report`。每个阶段取最后一份有效完整快照，跳过残缺快照并警告。不要把累计快照相加。
+
+```powershell
+Select-String -Path .\omen-v13.log -Pattern 'MoE routes:|MoE hot: .* layer=0 '
+python .\omen4\moe_stats.py .\omen-v13.log
+Import-Csv .\omen-v13-moe\layers.csv |
+  Where-Object { $_.phase -eq 'decode' } |
+  Sort-Object { [double]$_.top8_pct } -Descending |
+  Format-Table layer,rows,top8_ids,top8_pct,n80,shared_top8,prefill_top8_decode_pct
+```
+
+| 文件 | 能回答的问题 |
+| --- | --- |
+| `layers.csv` | 哪些层更集中？`effective_experts` 为香农熵的自然指数，越小表示越集中。解码行的 `shared_top8` 是两阶段前 8 名的交集个数，`prefill_top8_decode_pct` 是预填前 8 名实际覆盖的解码选择比例。 |
+| `experts.csv` | 每层哪些 ID 最热？`count` 为选中次数，`share_pct` 的分母是该层全部选择次数，`selected_rows_pct` 的分母是该层实际行数。 |
+| `windows.csv` | 热点能持续吗？同一阶段相邻快照做差。`prev_top8_pct` 是上一段前 8 名在本段的覆盖率，`shared_prev_top8` 是相邻两段前 8 名的交集个数。每个阶段首段留空。 |
+
+`rank_alpha` 和 `rank_r2` 来自正频次专家的 `log(次数)` 对 `log(排名)` 线性拟合，分别为斜率的相反数和决定系数。它们只能提示曲线是否近似 Zipf 形状。判断常驻候选时，优先看上一段热门专家在下一段的覆盖率，再用不同主题复测。短回答可通过多次同类请求获得多个解码窗口，也可降低 `EVERY`，同时预填日志量会增加。
+
+`compare.cmake`、`check.cmake` 和生成的 `server.ps1` 使用脚本设置覆盖对应环境变量。可用以下命令检查 4 万个合成输入的采集流程，结果目录内的 `1-tier_v12_40k.log` 可用同一脚本解析。真实热点需要代表实际业务的文本。
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v12_40k `
+  -DCTX=250112 -DDEPTH=40000 -DGENERATE=128 -DTHREADS=4 -DLAYERS=99 `
+  -DBATCH=2048 -DUBATCH=512 -DMOE_STATS_EVERY=4096 -DMOE_STATS_TOP=16 `
+  -DMOE_STATS_FULL=ON -P omen4/compare.cmake
+```
+
+启用统计会增加图节点、ID 回读、微批间同步和日志开销。**测吞吐前设置 `$env:LLAMA_MOE_STATS_EVERY = '0'` 并重启**，脚本则使用 `-DMOE_STATS_EVERY=0`。统计不改变专家选择，不创建专家权重副本。
 
 ### V12 先看放置和显存，再测速度
 
@@ -215,6 +274,9 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 | `LLAMA_QSA_ACTIVE_BOUND` | `QSA_ACTIVE_BOUND` | 1 | 按已经使用的最大物理槽号加一并补齐后的上界判断，允许不同查询重复使用同一行。设 0 恢复按保留上下文容量判断。 |
 | `LLAMA_QSA_MAX_CHUNKS` | `QSA_MAX_CHUNKS` | 64 | 预填热行不足时每层允许的最大注意力分段数，范围 1 至 64。设 32 可回到上一版限制。 |
 | `LLAMA_QSA_PROFILE_EVERY` | `QSA_PROFILE_EVERY` | 0 | 每 N 次单 token 图执行采样一次。默认关闭，独立于 `LLAMA_QSA_LOG_EVERY`。 |
+| `LLAMA_MOE_STATS_EVERY` | `MOE_STATS_EVERY` | 0 | 0 关闭。正数时记录每次路由，各阶段每新增至少 N 个 token 在微批结束后打印累计快照。阶段切换、服务端打印任务耗时和上下文释放时补报未打印的数据。 |
+| `LLAMA_MOE_STATS_TOP` | `MOE_STATS_TOP` | 8 | `MoE hot` 最多列出多少位活跃专家，范围 1 到 1024。只控制打印长度。 |
+| `LLAMA_MOE_STATS_FULL` | `MOE_STATS_FULL` | 0 | 1 额外输出每层全部 ID 的 `MoE counts`，供 `moe_stats.py` 分析。需同时启用 `EVERY`。 |
 | `GGML_CPU_MOE_DECODE` | `CPU_MOE_DECODE` | 0 | 实验性 CPU 单 token 专家调度。至少 16 个专家、选中数不超过 16、输出行数至少 64 时共享 64 行任务队列。此进程内其他满足条件的模型也会使用。 |
 | `LLAMA_QSA_COMPACT_ROWS` | `COMPACT_ROWS` | 1 | 按查询组减少行列表的填充空间，保持检索预算。 |
 | `LLAMA_QSA_INDEX_TYPE` | `INDEX_TYPE` | same | 索引跟随 K 精度，也可指定 `q4_0`、`q8_0` 或 `f16`。精度会影响内存和选块结果。 |

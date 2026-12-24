@@ -4,6 +4,30 @@ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 105
 
 The [optimization history in Chinese](optimization-history.zh-CN.md) traces the original requirements, implementation changes and test results back to the imported llama.cpp snapshot.
 
+## V13 - Count routed experts by layer
+
+Rebuild the server and its libraries. Set these variables before starting Qwen4Exp. Add `--log-file .\omen-v13.log --log-colors off` to the existing server command. See the [Windows guide](README.zh-CN.md) for a complete example. Use one slot, a fresh context and a representative 40,000-token prompt. Start a separate log for each workload.
+
+```powershell
+$env:LLAMA_MOE_STATS_EVERY = '4096'
+$env:LLAMA_MOE_STATS_TOP = '16'
+$env:LLAMA_MOE_STATS_FULL = '1'
+```
+
+`MoE routes` identifies a cumulative snapshot by context, sequence number and phase. `MoE hot` ranks active IDs by count, breaking ties by ascending ID. Identify an expert by its zero-based layer and ID together. `rows` counts executed rows, which can be much smaller in the final layer. For routing to eight experts per row, expect `picks = rows * 8` and `invalid=0`. Each selected ID counts once. `top8`, `top16` and `top32` measure the fraction of picks covered by the most frequent experts. `n50`, `n80` and `n90` give the minimum number of experts needed to cover each percentage.
+
+The server tags prefill and decode separately even in mixed batches. Statistics accumulate across requests and slots in a context. Warmup, sequence probes, shared experts and the extra MTP block are excluded. Cached prompts generate no new picks for reused rows. Recomputations and speculative verification can add picks. The first output token normally comes from prefill. Untagged batches default to decode for one token and prefill otherwise. Random benchmark routing disables counters.
+
+After the request finishes, run `python .\omen4\moe_stats.py .\omen-v13.log` with Python 3. The script uses the standard library and reads UTF-8 or BOM-marked UTF-16. It takes the latest complete `MoE counts` snapshot per phase for the first context. Use `--ctx` to select another context and `--out` to change the default `.\omen-v13-moe` directory.
+
+- `layers.csv` gives concentration, entropy-based effective expert count and how well the prefill top eight cover decode picks. `rank_alpha` and `rank_r2` describe a log-count versus log-rank fit for positive counts. They cannot establish a power law.
+- `experts.csv` includes every ID, its rank, count, share of all picks and percentage of rows selecting it.
+- `windows.csv` differences consecutive snapshots within each phase. Compare `top8_pct` with `prev_top8_pct` to see whether the previous window's top eight keep their coverage. The first window has no prior sample. For 256 equally frequent experts, eight cover 3.125% of picks. Small samples can inflate the observed top share.
+
+For `compare.cmake` and `check.cmake`, add `-DMOE_STATS_EVERY=4096 -DMOE_STATS_TOP=16 -DMOE_STATS_FULL=ON` before `-P`. Script settings override the environment. Use synthetic input to check collection and real text to choose candidates. Capturing compact IDs adds graph nodes, readbacks, possible synchronization between microbatches and log traffic. Restore `LLAMA_MOE_STATS_EVERY=0` and restart before measuring throughput. Placement and the no-replica policy stay in effect.
+
+Run `python -B omen4/test_moe_stats.py -v` for the analysis tests. Set `BIN_DIR` to a directory containing `llama-bench` and `test-llama-archs` to include the small CPU integration test.
+
 ## V12 - CUDA placement for Qwen4Exp
 
 Use `-ngl 99 -ot ".ffn_.*_exps.=CPU" --moe-cache-fit -fit on --fit-target 1024`. On a single CUDA GPU with the memory budget enabled, `LLAMA_QWEN4_CUDA_PRIORITY=1` is the default. The fitter first tries all shared experts, routers, QSA projections including the indexer, and GDN weights. It reduces the ordinary layer count within the requested maximum. If necessary, it retains the shared experts and routers and tests a shorter suffix of attention/GDN blocks. If that also fails, it returns to ordinary layer fitting. Set the switch to `0` to compare the previous policy. Explicit tensor overrides take precedence. Zero GPU layers, multiple devices, tensor parallelism, separate draft models and the extra MTP block do not receive the target's priority plan.
@@ -47,7 +71,7 @@ The [CPU device simulation](qsa-v11.csv) used an Apple M4, synthetic Qwen4Exp we
 
 ## Routed experts and CUDA host memory
 
-Use the current master branch for V12. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
+Use the current master branch for V13. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
 
 Qwen4Exp uses the original routed expert weights. It creates no hot expert replicas, performs no cache warmup and borrows no compute buffers for expert storage. Legacy cache size and CPU share arguments are ignored. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
 
@@ -379,6 +403,9 @@ Edit [settings.cmake](settings.cmake) or add overrides before `-P`. Command-line
 | KV_HOT_PACK | OFF | Pack fragmented KV uploads on compatible CUDA devices. |
 | QSA_LOG_EVERY | 32 | Microbatches between runtime samples. Set 0 for startup and shutdown only. |
 | QSA_PROFILE_EVERY | 0 | Synchronize and time selected operators every N single-token steps. |
+| MOE_STATS_EVERY | 0 | Zero disables counting. A positive value counts every selection and logs each phase after at least N more tokens, at microbatch boundaries. Pending counts also flush at phase changes, server task timings and context teardown. |
+| MOE_STATS_TOP | 8 | Number of active experts to print per layer, from 1 to 1024. Only affects the log ranking. |
+| MOE_STATS_FULL | OFF | Include all counts in expert ID order for `moe_stats.py` when counting is enabled. |
 | CPU_MOE_DECODE | OFF | Schedule single-token expert row tiles in one CPU work queue. |
 | GPU_PIN_RETRY | ON | Retry CUDA host weight allocations with smaller groups of whole tensors. |
 | QSA_ACTIVE_BOUND | ON | Bound hot-row placement by the padded range of physical KV cells. OFF restores the reserved-context bound. |

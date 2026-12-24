@@ -1642,6 +1642,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_moe_routes.clear();
 
     params = {};
 
@@ -2616,6 +2617,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
+    }
+
+    if (hparams.moe_stats_every && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            !cparams.moe_random_routing && il >= 0 && il < n_layer && n_tokens > 0) {
+        // Top-k is a strided view of argsort. Keep only the selected columns alive after the graph.
+        if (res->t_moe_routes.empty()) {
+            res->t_moe_routes.resize(n_layer);
+        }
+        auto * ids = ggml_cont(ctx0, selected_experts);
+        ggml_set_output(ids);
+        ggml_build_forward_expand(gf, ids);
+        res->t_moe_routes[il] = ids;
     }
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)

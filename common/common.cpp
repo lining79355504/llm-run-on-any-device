@@ -2141,7 +2141,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            auto * input = batch.get();
+            llama_batch_ext_set_moe_phase(input, LLAMA_MOE_PHASE_SKIP);
+            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, input);
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -2210,7 +2212,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
-        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        auto * input = batch.get();
+        llama_batch_ext_set_moe_phase(input, LLAMA_MOE_PHASE_SKIP);
+        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, input);
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);

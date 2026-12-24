@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_moe_stats;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -215,6 +216,9 @@ struct llama_context {
     llama_perf_context_data perf_get_data() const;
     void perf_reset();
 
+    bool moe_stats_enabled() const { return moe_stats != nullptr; }
+    void moe_stats_flush();
+
     llama_memory_breakdown memory_breakdown() const;
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
@@ -371,6 +375,7 @@ private:
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_moe_host> moe_host;
+    std::unique_ptr<llama_moe_stats> moe_stats;
 
     uint32_t qsa_log_countdown = 0;
     uint32_t qsa_profile_count = 0;

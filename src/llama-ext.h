@@ -155,6 +155,18 @@ LLAMA_API size_t llama_get_memory_available();
 
 LLAMA_API bool llama_model_supports_moe_cache(const llama_model * model);
 
+// Tag input rows before llama_process. The default infers the phase from the input batch size.
+enum llama_moe_phase : int8_t {
+    LLAMA_MOE_PHASE_AUTO,
+    LLAMA_MOE_PHASE_SKIP,
+    LLAMA_MOE_PHASE_PREFILL,
+    LLAMA_MOE_PHASE_DECODE,
+};
+// Use -1 for the entire batch. Returns false for an invalid phase or index.
+LLAMA_API bool llama_batch_ext_set_moe_phase(llama_batch_ext * batch, llama_moe_phase phase, int32_t idx = -1);
+LLAMA_API bool llama_moe_stats_enabled(const llama_context * ctx);
+LLAMA_API void llama_moe_stats_flush(llama_context * ctx);
+
 // Set after loading and before the first context is created.
 LLAMA_API void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute, bool pin_experts = false);
 

@@ -1088,6 +1088,9 @@ public:
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
+    // Compact copies of the final route IDs indexed by trunk layer.
+    std::vector<ggml_tensor *> t_moe_routes;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 

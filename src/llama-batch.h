@@ -120,6 +120,8 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 // MTP contexts also take the target model's hidden state (n_embd_nextn size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
+enum llama_moe_phase : int8_t;
+
 struct llama_batch_ext {
     const size_t n_tokens_max;     // max number of tokens that can be stored in the batch
     const size_t n_embd_inp;       // decoder embd row width
@@ -143,6 +145,7 @@ struct llama_batch_ext {
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
         int32_t      state_row = -1; // row of ctx_state_src's h_nextn device buffer used as state, -1 if none
         bool         output = false; // TODO: have dedicated output flags
+        llama_moe_phase moe_phase = {};
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;

@@ -379,6 +379,9 @@ struct llama_hparams {
     uint32_t qsa_prefetch_mib_s = 0;
     uint32_t qsa_log_every = 0;
     uint32_t qsa_profile_every = 0;
+    uint32_t moe_stats_every = 0;
+    uint32_t moe_stats_top = 8;
+    bool moe_stats_full = false;
     uint32_t qsa_max_chunks = 64;
     bool qsa_active_bound = true;
     bool qsa_hot_split = false;

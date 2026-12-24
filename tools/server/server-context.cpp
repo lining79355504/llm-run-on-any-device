@@ -819,6 +819,7 @@ struct server_slot {
     }
 
     void print_timings() const {
+        llama_moe_stats_flush(ctx_tgt);
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
@@ -5096,7 +5097,13 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            auto * input = batch.view.get();
+            if (llama_moe_stats_enabled(ctx_tgt)) {
+                for (int i = 0; i < batch.view.size(); ++i) {
+                    llama_batch_ext_set_moe_phase(input, batch.tokens[off + i].is_prompt ? LLAMA_MOE_PHASE_PREFILL : LLAMA_MOE_PHASE_DECODE, i);
+                }
+            }
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, input);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

@@ -97,6 +97,16 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     if (arch == LLM_ARCH_QWEN4EXP) {
         hparams.qsa_log_every = qwen4exp_retrieval_param("LLAMA_QSA_LOG_EVERY", 32);
         hparams.qsa_profile_every = qwen4exp_retrieval_param("LLAMA_QSA_PROFILE_EVERY");
+        hparams.moe_stats_every = qwen4exp_retrieval_param("LLAMA_MOE_STATS_EVERY");
+        hparams.moe_stats_top = qwen4exp_retrieval_param("LLAMA_MOE_STATS_TOP", 8);
+        if (!hparams.moe_stats_top || hparams.moe_stats_top > LLAMA_MAX_EXPERTS) {
+            throw std::invalid_argument(format("LLAMA_MOE_STATS_TOP must be in [1, %d]", LLAMA_MAX_EXPERTS));
+        }
+        const uint32_t full = qwen4exp_retrieval_param("LLAMA_MOE_STATS_FULL");
+        if (full > 1) {
+            throw std::invalid_argument("LLAMA_MOE_STATS_FULL must be 0 or 1");
+        }
+        hparams.moe_stats_full = full != 0;
         hparams.qsa_max_chunks = qwen4exp_retrieval_param("LLAMA_QSA_MAX_CHUNKS", 64);
         if (hparams.qsa_max_chunks == 0 || hparams.qsa_max_chunks > 64) {
             throw std::invalid_argument("LLAMA_QSA_MAX_CHUNKS must be in [1, 64]");

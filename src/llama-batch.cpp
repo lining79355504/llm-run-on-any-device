@@ -1720,6 +1720,22 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
     return batch->set_span_type(span, type);
 }
 
+bool llama_batch_ext_set_moe_phase(llama_batch_ext * batch, llama_moe_phase phase, int32_t idx) {
+    if (!batch || phase < LLAMA_MOE_PHASE_AUTO || phase > LLAMA_MOE_PHASE_DECODE) {
+        return false;
+    }
+    if (idx == -1) {
+        for (auto & token : batch->tokens) {
+            token.moe_phase = phase;
+        }
+    } else if (idx >= 0 && (size_t) idx < batch->tokens.size()) {
+        batch->tokens[idx].moe_phase = phase;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
 }

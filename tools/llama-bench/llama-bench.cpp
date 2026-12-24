@@ -2199,7 +2199,7 @@ struct ctx_state {
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
-static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads, bool warmup = false) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2217,7 +2217,11 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
             tokens[i] = std::rand() % n_vocab;
         }
         common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
-        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        auto * input = batch.get();
+        if (llama_moe_stats_enabled(ctx)) {
+            llama_batch_ext_set_moe_phase(input, warmup ? LLAMA_MOE_PHASE_SKIP : LLAMA_MOE_PHASE_PREFILL);
+        }
+        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, input);
         if (res != 0) {
             fprintf(stderr, "%s: failed to decode prompt batch, res = %d\n", __func__, res);
             return false;
@@ -2229,7 +2233,7 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     return true;
 }
 
-static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
+static bool test_gen(llama_context * ctx, int n_gen, int n_threads, bool warmup = false) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2244,7 +2248,11 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     for (int i = 0; i < n_gen; i++) {
         batch.clear();
         batch.add(token, pos++, 0, true);
-        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        auto * input = batch.get();
+        if (warmup) {
+            llama_batch_ext_set_moe_phase(input, LLAMA_MOE_PHASE_SKIP);
+        }
+        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, input);
         if (res != 0) {
             fprintf(stderr, "%s: failed to decode generation batch, res = %d\n", __func__, res);
             return false;
@@ -2477,7 +2485,7 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup prompt run\n", params_idx, params_count);
                 }
                 //test_prompt(ctx, std::min(t.n_batch, std::min(t.n_prompt, 32)), 0, t.n_batch, t.n_threads);
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads, true);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt warmup\n", __func__);
                     llama_free(ctx);
@@ -2489,7 +2497,7 @@ int llama_bench(int argc, char ** argv) {
                 if (params.progress) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup generation run\n", params_idx, params_count);
                 }
-                bool res = test_gen(ctx, 1, t.n_threads);
+                bool res = test_gen(ctx, 1, t.n_threads, true);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen warmup\n", __func__);
                     llama_free(ctx);

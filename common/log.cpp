@@ -564,6 +564,7 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
     if (level == GGML_LOG_LEVEL_INFO && (strncmp(text, "QSA ", 4) == 0 ||
             strncmp(text, "Qwen4 ", 6) == 0 || strncmp(text, "estimate Qwen4 ", 15) == 0 || strncmp(text, "estimate MoE shared:", 20) == 0 ||
             strncmp(text, "Memory budget:", 14) == 0 || strncmp(text, "MoE shared:", 11) == 0 ||
+            strncmp(text, "MoE routes:", 11) == 0 || strncmp(text, "MoE hot:", 8) == 0 || strncmp(text, "MoE counts:", 11) == 0 ||
             strncmp(text, "MoE pin:", 8) == 0 || strncmp(text, "MoE LoRA:", 9) == 0 || strncmp(text, "MoE cache total:", 16) == 0)) {
         verbosity = LOG_LEVEL_INFO;
     }
