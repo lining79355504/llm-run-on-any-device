@@ -2,6 +2,8 @@
 
 This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 1050 Ti. The CUDA changes are experimental. Full-model tests need local model weights. No model or Windows binaries are bundled.
 
+The [optimization history in Chinese](optimization-history.zh-CN.md) traces the original requirements, implementation changes and test results back to the imported llama.cpp snapshot.
+
 ## Routed experts and CUDA host memory
 
 Use the latest source ZIP or apply [budget-to-direct.patch](budget-to-direct.patch) to the dual-budget release. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
