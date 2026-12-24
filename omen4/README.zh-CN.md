@@ -10,7 +10,7 @@
 
 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
 
-在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。也可解压完整源码包。已有双池版源码时，将 [增量补丁](budget-to-direct.patch) 放进 `omen4`，运行 `git apply --check omen4/budget-to-direct.patch`，检查通过后运行 `git apply omen4/budget-to-direct.patch`。完整包无需再应用补丁。
+在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。已有仓库用 `git pull --ff-only origin master` 更新。V11 使用当前分支的源码，历史补丁和旧 ZIP 仅供回溯。
 
 ```powershell
 cmake --version
@@ -28,7 +28,7 @@ cmake --build build-cuda --config Release --parallel 3 `
 & '.\build-cuda\bin\Release\llama-server.exe' --list-devices
 ```
 
-`test-kv-tier.exe` 无需模型，用真实临时文件和模拟内存压力检查批量写入、乱序回读、映射、覆盖旧页、冷热回迁和专家读取期间的暂停。最后一条应列出 CUDA 设备。`61` 对应 GTX 1050 Ti 的计算能力 6.1，`--parallel 3` 控制编译并发。此配置面向本地 HTTP API，关闭了 UI 编译和 OpenSSL。每次升级都要一起更新 exe 和同目录的 DLL。更换工具链后若缓存冲突，换一个构建目录，并同步修改后续命令中的路径。
+`test-kv-tier.exe` 无需模型，用真实临时文件和模拟内存压力检查锁页分块重试、批量写入、乱序回读、映射、覆盖旧页、冷热回迁和专家读取期间的暂停。最后一条应列出 CUDA 设备。`61` 对应 GTX 1050 Ti 的计算能力 6.1，`--parallel 3` 控制编译并发。此配置面向本地 HTTP API，关闭了 UI 编译和 OpenSSL。每次升级都要一起更新 exe 和同目录的 DLL。更换工具链后若缓存冲突，换一个构建目录，并同步修改后续命令中的路径。
 
 ## 2. 配置并启动
 
@@ -48,6 +48,11 @@ $env:LLAMA_QSA_INDEX_TYPE = 'same'
 $env:LLAMA_QSA_COMPACT_ROWS = '1'
 $env:LLAMA_QSA_HOT_ROWS = '16640'
 $env:LLAMA_QSA_HOT_SPLIT = '1'
+$env:LLAMA_QSA_ACTIVE_BOUND = '1'
+$env:LLAMA_QSA_MAX_CHUNKS = '64'
+$env:LLAMA_QSA_PROFILE_EVERY = '0'
+$env:GGML_CPU_MOE_DECODE = '0'
+$env:LLAMA_GPU_PIN_RETRY = '1'
 $env:LLAMA_QSA_HOT_PACK = '0'
 $env:LLAMA_QSA_LOG_EVERY = '16'
 $env:LLAMA_MEMORY_BUDGET = '1'
@@ -72,7 +77,7 @@ $env:LLAMA_MOE_CACHE_FIT_KV_MIB = '1024'
   -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
   -t 4 -c $ctx -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 `
   --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 |
-  Tee-Object -FilePath .\omen-v10.log
+  Tee-Object -FilePath .\omen-v11.log
 ```
 
 另开一个 PowerShell 窗口，确认 `/health` 返回正常，再发送一个短请求。
@@ -86,6 +91,35 @@ $result.timings
 ```
 
 用 Ctrl+C 停止服务。首次排查时可将 `$ctx` 改为 `32768`，重新执行 `& $server` 开头的整条命令。调整环境变量后也要重启。需要局域网访问时可改为 `--host 0.0.0.0`，同时设置访问控制并限制防火墙的来源地址。示例默认只监听本机。
+
+### V11 在 4 万 token 下的复测
+
+上面的命令用于 1M 容量和分层 KV。要单独排查 512 微批的容量回退，在已设置模型路径的同一窗口停止服务，运行下面的对照。首轮只跑一档，主存保留历史，禁用 KV 临时文件。`-DCTX=250112` 对齐实机日志的 KV 槽数，实际输入仍为 40,000。脚本允许 `--moe-cache-fit` 自选加载方式，和手动指定 `-lm dio` 的日志相比较时要核对 `load_mode` 和 `effective_ngl`。
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v11_40k `
+  -DCTX=250112 -DDEPTH=40000 -DGENERATE=128 -DTHREADS=4 -DLAYERS=99 `
+  -DBATCH=2048 -DUBATCH=512 -DGPU_PINNED_MIB=16384 -DGPU_PIN_RETRY=ON `
+  -DQSA_LOG_EVERY=1 -DQSA_PROFILE_EVERY=0 -DCPU_MOE_DECODE=OFF `
+  -P omen4/compare.cmake
+```
+
+要对比旧版的分段规则，把 `-DPROFILES=tier_v11_40k` 换成 `"-DPROFILES=tier_v11_legacy;tier_v11_40k"`。每档各处理 4 万输入。先看 `build-omen4-results/compare-*/rates.csv` 中的预填和解码速度，再看 `cache.csv` 的 `over_capacity_samples`、`copies`、`scatters`、显存余量和实际 GPU 层数。`QSA_LOG_EVERY=1` 逐批采样，可能包含预热。纯测速时调回 16 或 32，保持两档一致。
+
+若希望直接用服务验证同样的输入规模，保留上面的环境变量，并改用以下设置。`LLAMA_QSA_HOT_ROWS=40960` 覆盖连续写入的 40,000 个输入和短回答。按实机 7 个 GPU QSA 层、每行 576 字节估计，热槽从约 64 MiB 增至 157.5 MiB。若 GPU 层数下降或显存紧张，可试 `16640` 加 `LLAMA_QSA_HOT_PACK=1`。较长会话超过热槽后仍按需替换，`40960` 不限制总上下文。
+
+```powershell
+$env:LLAMA_QSA_HOT_ROWS = '40960'
+$env:LLAMA_KV_DISK_ENABLE = '0'
+$env:LLAMA_QSA_PROFILE_EVERY = '64'
+& $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
+  -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
+  -t 4 -c 250112 -b 2048 -ub 512 -np 1 --host 127.0.0.1 --port 11435 `
+  --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 |
+  Tee-Object -FilePath .\omen-v11-profile.log
+```
+
+该服务只按实际请求长度计算。连续生成至少 64 个单 token 步后，检查 `QSA profile`。`graph_ms` 记录采样步的计算图执行时间，`moe_cpu_ms`、`moe_gpu_ms` 分别统计两端的 `MUL_MAT_ID`，`fa_ms`、`gdn_ms` 和 `index_ms` 分别统计 Flash Attention、Gated DeltaNet 和索引算子区间。`nodes` 是计时的目标节点数。各区间含同步开销，未覆盖输入准备、全部数据搬运和其余算子。外部程序已安装评估回调时跳过采样。**测吞吐前设 `$env:LLAMA_QSA_PROFILE_EVERY = '0'` 并重启。** 只改 `$env:GGML_CPU_MOE_DECODE = '1'` 即可单独对照 CPU 专家调度。
 
 ## 3. 启动参数怎么选
 
@@ -112,7 +146,8 @@ $result.timings
 | --- | --- | --- | --- |
 | `LLAMA_MEMORY_BUDGET` | `MEMORY_BUDGET` | 1 | Qwen4Exp 统一管理主存和每张独显。0 切回上一版策略。磁盘分层独立开关。 |
 | `LLAMA_GPU_PINNED_MIB` | `GPU_PINNED_MIB` | 未设置 | 开启双池管理时优先使用该值，按模型限制 CUDA 锁页主存，示例为 16384 MiB。设 0 关闭该池，直接加载也受限。 |
-| `LLAMA_MOE_PIN_MAX_MIB` | `MOE_PIN_MAX_MIB` | 18432 | 未设新参数时使用的旧上限，仅限制自动加载和映射注册，显式 `-lm dio` 或 `-lm none` 仍可请求主机缓冲区。 |
+| `LLAMA_MOE_PIN_MAX_MIB` | `MOE_PIN_MAX_MIB` | 18432 | 未设置显式池时限制自动加载、映射注册和开启重试的 `-lm dio` 权重。`-lm none` 需要显式池才能限制。 |
+| `LLAMA_GPU_PIN_RETRY` | `GPU_PIN_RETRY` | 1 | 双池开启时，`-lm dio` 或显式锁页池的 CUDA 主机权重分配失败后按整张量缩小分块。连续 3 个单张量失败后剩余使用普通主存。0 恢复旧分配方式。 |
 | `GGML_CUDA_NO_PINNED` | 环境变量 | 0 | 1 禁用 CUDA 后端锁页分配和映射注册。 |
 | `GGML_CUDA_REGISTER_HOST` | 环境变量 | Windows CUDA 默认 1 | 0 禁止原地注册，仍可使用直接加载的主机缓冲区。 |
 | `LLAMA_KV_DISK_ENABLE` | `KV_DISK_ENABLE` | 0 | 1 开启 V10 自动分层，0 关闭。仅适用于 Qwen4Exp 单流 QSA 和行式 FA。|
@@ -128,9 +163,13 @@ $result.timings
 | `LLAMA_KV_PINNED_MIB` | `KV_PINNED_MIB` | 32 | 每个上下文的锁页内存预算，单位 MiB，含上传暂存区和各层的 L2 副本。0 关闭。占用系统内存。 |
 | `LLAMA_KV_MOE_GUARD_MIB` | `KV_MOE_GUARD_MIB` | 512 | 给尚未锁页的映射专家额外保留的可用内存上限。实际取专家映射量与此值中的较小值。0 取消额外预留。 |
 | `LLAMA_QSA_HOT_ROWS` | `KV_HOT_ROWS` | 0 | 分层开启且未指定时使用 16640。显式指定 0 需要先关闭磁盘分层。正数须为 256 的倍数，每个分配到设备的 QSA 层单独使用这份行数。分级需要 FA、KV 卸载和单一 KV 流。 |
-| `LLAMA_QSA_HOT_SPLIT` | `KV_HOT_SPLIT` | 1 | 启用热缓存后按容量拆分注意力，保留 FFN 微批次。单列表装不下或需要超过 32 段时回退 CPU。设 0 恢复 V6 的整批容量检查。 |
+| `LLAMA_QSA_HOT_SPLIT` | `KV_HOT_SPLIT` | 1 | 启用热缓存后按容量拆分注意力，保留 FFN 微批次。单列表装不下或需要超过 `LLAMA_QSA_MAX_CHUNKS` 段时回退 CPU。设 0 恢复 V6 的整批容量检查。 |
 | `LLAMA_QSA_HOT_PACK` | `KV_HOT_PACK` | 0 | 实验功能。设 1 在支持的 CUDA 后端打包零散缺失行，每行附加 4 字节槽号，每设备共享 4 MiB 暂存。连续目标区间仍直接复制。 |
 | `LLAMA_QSA_LOG_EVERY` | `QSA_LOG_EVERY` | 32 | 每 N 个微批次采样，单 token 和多 token 切换时也采样。1 适合排查，0 关闭周期采样及分段计时。 |
+| `LLAMA_QSA_ACTIVE_BOUND` | `QSA_ACTIVE_BOUND` | 1 | 按已经使用的最大物理槽号加一并补齐后的上界判断，允许不同查询重复使用同一行。设 0 恢复按保留上下文容量判断。 |
+| `LLAMA_QSA_MAX_CHUNKS` | `QSA_MAX_CHUNKS` | 64 | 预填热行不足时每层允许的最大注意力分段数，范围 1 至 64。设 32 可回到上一版限制。 |
+| `LLAMA_QSA_PROFILE_EVERY` | `QSA_PROFILE_EVERY` | 0 | 每 N 次单 token 图执行采样一次。默认关闭，独立于 `LLAMA_QSA_LOG_EVERY`。 |
+| `GGML_CPU_MOE_DECODE` | `CPU_MOE_DECODE` | 0 | 实验性 CPU 单 token 专家调度。至少 16 个专家、选中数不超过 16、输出行数至少 64 时共享 64 行任务队列。此进程内其他满足条件的模型也会使用。 |
 | `LLAMA_QSA_COMPACT_ROWS` | `COMPACT_ROWS` | 1 | 按查询组减少行列表的填充空间，保持检索预算。 |
 | `LLAMA_QSA_INDEX_TYPE` | `INDEX_TYPE` | same | 索引跟随 K 精度，也可指定 `q4_0`、`q8_0` 或 `f16`。精度会影响内存和选块结果。 |
 | `LLAMA_QSA_BLOCK_SIZE` | `BLOCK_SIZE` | 0 | 0 使用模型原生池化。64 或 128 改变检索粒度，需用长文细节问答验证质量。 |
@@ -172,8 +211,8 @@ $result.timings
 
 ```powershell
 Get-ChildItem Env:GGML_CUDA_NO_PINNED,Env:GGML_CUDA_REGISTER_HOST -ErrorAction SilentlyContinue
-Select-String -Path .\omen-v10.log -Pattern 'Memory budget|MoE shared|MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
-Select-String -Path .\omen-v10.log -Pattern 'stage=pin|stage=weights|QSA pinned total|QSA tier total|eval time' | Select-Object -Last 12
+Select-String -Path .\omen-v11.log -Pattern 'Memory budget|MoE shared|MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
+Select-String -Path .\omen-v11.log -Pattern 'stage=pin|stage=weights|QSA pinned total|QSA tier total|eval time' | Select-Object -Last 12
 ```
 
 | 日志 | 如何判断 |
@@ -183,6 +222,7 @@ Select-String -Path .\omen-v10.log -Pattern 'stage=pin|stage=weights|QSA pinned 
 | `MoE pin fit` | CUDA 自动适配的加载计划。`available_mib` 为可用物理内存，0 表示未知。`required_mib` 为尝试直接分配所需的估算总量。`host_buffers=0` 时检查 `GGML_CUDA_NO_PINNED`，`explicit_mode=1` 表示命令行已固定加载方式。 |
 | `MoE pin: load_mode=...` | 按地址去重统计主存中的路由专家。`cuda_host_mib` 为实际分到 `CUDA_Host` 的权重，`registered_mib` 为本上下文成功原地注册的映射权重。二者相加后和 `host_experts_mib` 比较。`other_host_mib` 为剩余部分。它们不含 KV、工作区和其他模型权重。 |
 | `stage=placement` | 显存预算触发减层时显示 `requested_ngl` 和 `effective_ngl`。 |
+| `stage=pin_chunks` | 每个 CUDA 权重上下文的申请次数、失败次数、实际锁页 MiB 和普通主存张量数。切块后重试成功仍会保留首次失败记录。总量看 `stage=weights`。 |
 | `stage=weights` | `fixed_pinned_mib`、`routed_pinned_mib`、`input_pinned_mib` 分别统计已锁页的固定权重、路由专家和独立输入嵌入。 |
 | `stage=state`、`stage=pin` | 前者记录各类常驻状态的锁页分配，后者记录新池的 `limit_mib` 上限和 `used_mib` 实际占用。 |
 | `cache=0`、`replica_mib=0`、`borrowed_bytes=0` | 未创建路由专家缓存，未借用工作区。映射注册与此独立。 |
@@ -205,7 +245,7 @@ Select-String -Path .\omen-v10.log -Pattern 'stage=pin|stage=weights|QSA pinned 
 
 ### 1M 容量下的 QSA 索引
 
-用 `Select-String -Path .\omen-v10.log -Pattern 'QSA index:'` 查看当前模型。按单路、10 个索引层、索引键宽 128 估算，`-ctk q4_0` 配合 `LLAMA_QSA_INDEX_TYPE=same` 时，索引张量和固定数组合计约 **1,492 MiB**。分级模式将它们放在主存，L3 软上限和磁盘下沉策略只管理完整 K/V 页。先看日志中的 `layers`、`head_size`、`type` 和 `cells`，再套用表中的数字。
+用 `Select-String -Path .\omen-v11.log -Pattern 'QSA index:'` 查看当前模型。按单路、10 个索引层、索引键宽 128 估算，`-ctk q4_0` 配合 `LLAMA_QSA_INDEX_TYPE=same` 时，索引张量和固定数组合计约 **1,492 MiB**。分级模式将它们放在主存，L3 软上限和磁盘下沉策略只管理完整 K/V 页。先看日志中的 `layers`、`head_size`、`type` 和 `cells`，再套用表中的数字。
 
 | 索引类型 | 单层每位置字节 | 40,000 个位置对应的行容量 | 1,048,576 个位置的张量 | 加固定数组后 |
 | --- | ---: | ---: | ---: | ---: |
@@ -268,6 +308,10 @@ cmake "-DMODEL=$model" "-DLORA=$lora" `
 
 | 配置 | 观察目标 |
 | --- | --- |
+| `tier_v11_legacy` | 关闭磁盘层，使用 V10 的预留容量上界和 32 段限制。锁页和 CPU 专家开关与其他 V11 档保持一致。 |
+| `tier_v11` | 关闭磁盘层，测试新上界和分段限制，默认 16,640 个热槽。大批量长历史可能产生大量零散上传。 |
+| `tier_v11_pack` | 在 `tier_v11` 基础上打开打包，检查 `pack=1` 和 `scatters`。 |
+| `tier_v11_40k` | 关闭磁盘层和打包，每个设备 QSA 层指定 40,960 个热槽。 |
 | `tier_off` | 关闭热缓存，保留同样的批次。 |
 | `tier_v6` | 打开热缓存，关闭分段和打包。 |
 | `tier` | 打开分段，单独看容量回退和吞吐变化。 |
@@ -351,7 +395,7 @@ MTP 需要兼容的权重。`SPEC_TYPE=draft-mtp` 选择已有的推测解码路
 
 ## 7. 读日志和排查低速
 
-- **GPU 占了显存但利用率低**　看 `QSA config` 的 `moe_cache`、`row_lists` 和 `QSA sample` 中的 `FA`、`rows`、`index`、`MM_ID`。分子表示分配到 GPU 的图节点数，分母表示总数。分级下索引留在 CPU。可另开窗口运行 `nvidia-smi -l 1`，同时观察 Windows 任务管理器的 CUDA 引擎、共享显存和系统分页。
+- **GPU 占了显存但利用率低**　看 `QSA config` 的 `moe_cache`、`row_lists` 和 `QSA sample` 中的 `FA`、`rows`、`index`、`MM_ID`。分子表示分配到 GPU 的图节点数，分母表示总数。分段后一个注意力层可有多个节点。有 GPU 行式节点时，`list_slots` 和 `max_chunk_queries` 只取这些节点的最大值，`host_list_slots` 单列 CPU 节点。没有 GPU 行式节点时按 CPU 列表判断。`bound` 是本批不同物理行的保守上限。分级下索引留在 CPU。可另开窗口运行 `nvidia-smi -l 1`，同时观察 Windows 任务管理器的 CUDA 引擎、共享显存和系统分页。
 - **查检索量**　`logical_selected` 表示采样微批次最后一次查询按预算选中的逻辑行数，`skipped` 表示相对可见历史跳过的比例。`QSA hot total` 的 `hits`、`misses` 表示物理查找次数。回答准确率还需用已知答案验证。
 - **查回退**　`hot=off` 表示未开启热槽。`cpu_over_capacity` 表示列表超过容量或拆分上限，可增大热槽或减小 `-ub`。`no_row_list` 时先检查 FA、K/V 类型和 CUDA 架构。`fits` 仅说明容量足够，再核对 `rows` 和 `misses`。
 - **查传输**　对稳定解码区间取两次累计值的差，`(Δcopied_bytes + Δslot_bytes) / 生成 token 数` 得到每 token 的热缓存上传量。`copies` 是上传调用数，`scatters` 是打包分发次数。`plan_submit_ms` 和 `wait_ms` 是主机端规划提交和等待时间。短提示或连续目标区间可能没有分发操作。

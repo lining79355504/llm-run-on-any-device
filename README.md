@@ -1,6 +1,8 @@
 # llama.cpp
 
-**暗影精灵 4 · Qwen4 V10**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [需求、优化过程和原版差异](omen4/optimization-history.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [无权重回迁测试](tests/test-kv-tier.cpp) · [V10 磁盘读写对照](omen4/kv-io-v10.csv)
+**暗影精灵 4 · Qwen4 V11**　[Windows 编译、启动与参数说明](omen4/README.zh-CN.md) · [需求、优化过程和原版差异](omen4/optimization-history.zh-CN.md) · [优化设置](omen4/settings.cmake) · [英文指南](omen4/README.md) · [无权重回迁测试](tests/test-kv-tier.cpp) · [V10 磁盘读写对照](omen4/kv-io-v10.csv)
+
+[V11 的 40,000 token 对照](omen4/qsa-v11.csv)覆盖了 512 微批、QSA 热槽分段及打包上传。新增 CUDA 主机锁页分块重试、可选 CPU 专家调度和单步计时。数字来自合成模型与模拟设备。实机复测可从 [Windows 指南第 2 节](omen4/README.zh-CN.md) 的 `tier_v11_40k` 开始。
 
 Qwen4Exp 使用独立的主存与显存预算。单卡 CUDA 配合 `--moe-cache-fit` 和 `-fit on` 时，显存不足会下调 GPU 层数。设置 `$env:LLAMA_GPU_PINNED_MIB = '16384'` 可把模型权重和回落到主存的常驻状态的 CUDA 锁页额度设为 16 GiB。路由专家不再建立显存缓存副本。QSA 继续使用四级 KV 和按需磁盘读写。默认测试容量为 1,048,576，实际预填 40,000 个 token。详见 [Windows 编译与启动](omen4/README.zh-CN.md) 和 [模拟锁页测试](omen4/pin-matrix.csv)。GTX 1050 Ti 速度仍待实测。
 

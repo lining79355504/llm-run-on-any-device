@@ -4,9 +4,33 @@ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 105
 
 The [optimization history in Chinese](optimization-history.zh-CN.md) traces the original requirements, implementation changes and test results back to the imported llama.cpp snapshot.
 
+## V11 - Large prompt batches on a small GPU
+
+With QSA hot rows and splitting enabled, `LLAMA_QSA_ACTIVE_BOUND=1` caps the number of distinct row IDs by the padded physical KV range. If that range fits, a prompt can share hot slots across query groups. Otherwise `LLAMA_QSA_MAX_CHUNKS` allows 1 to 64 attention chunks per layer, default 64. A larger plan uses CPU attention. On mixed devices `host_list_slots` reports the CPU maximum separately. `list_slots` and `max_chunk_queries` refer to GPU row attention when available.
+
+Use the [Windows guide](README.zh-CN.md) to build and set `$model` and `$lora`. The first comparison below reserves 250,112 positions to match the observed cache, actually prefills 40,000 synthetic tokens and requests 128 output tokens. All four V11 profiles keep disk paging off. For a 1M capacity trial use `-DCTX=1048576` after checking free RAM.
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v11_40k `
+  -DCTX=250112 -DDEPTH=40000 -DGENERATE=128 -DTHREADS=4 -DLAYERS=99 `
+  -DBATCH=2048 -DUBATCH=512 -DGPU_PINNED_MIB=16384 -DQSA_LOG_EVERY=1 `
+  -P omen4/compare.cmake
+```
+
+- `tier_v11_legacy` uses the old reserved capacity bound and 32 chunks. The pinning policy stays the same across profiles.
+- `tier_v11` uses the new settings with 16,640 hot rows by default. Beyond that range, many small uploads can outweigh the benefit of keeping attention on the device.
+- `tier_v11_pack` also requests packed uploads. Check `pack=1`, `copies` and `scatters`. Packing adds four bytes per packed row and a shared 4 MiB device buffer.
+- `tier_v11_40k` sets 40,960 rows with packing off. Seven Q4_0 layers at 576 bytes per row need about 94 MiB more VRAM than 16,640 rows. Check the effective GPU layer count. Use `"-DPROFILES=tier_v11_legacy;tier_v11_40k"` for two separate runs.
+
+`LLAMA_GPU_PIN_RETRY=1` applies the model pin budget to `-lm dio` even without an explicit pool. An allocation returning a CPU buffer is retried with smaller groups before binding the tensors. Three consecutive single-tensor failures leave the rest in pageable memory. Check `stage=pin_chunks` and `stage=weights`. Set 0 to restore the earlier allocation policy.
+
+`GGML_CPU_MOE_DECODE=1` enables an experimental process-wide CPU path for a single token, at least 16 experts, at most 16 selected experts and at least 64 output rows. Each work item covers up to 64 rows of one selected expert. It keeps the original dot product and creates no expert replicas. `LLAMA_QSA_PROFILE_EVERY=64` samples every 64th single-token graph unless an application eval callback is present. `QSA profile` reports synchronized graph time and timings for routed expert matmuls, Flash Attention, Gated DeltaNet and the indexer. Sampling can change fusion and timing. Both switches default to 0. Disable profiling for throughput comparisons.
+
+The [CPU device simulation](qsa-v11.csv) used an Apple M4, synthetic Qwen4Exp weights with one QSA layer, native four-token blocks, a 2,048-token selection budget, Q4_0 K/V and a 1,048,576-token capacity. Each run fed 40,000 seeded tokens and 128 single-token steps. All 26,496 sampled logits matched V10 byte for byte. The 40,960-row run had no capacity fallback across 78 full 512-token microbatches. Upload counts include the final 64-token batch and all single steps. The device and scatter were simulated on CPU. These counts cannot establish CUDA speed or answer quality.
+
 ## Routed experts and CUDA host memory
 
-Use the latest source ZIP or apply [budget-to-direct.patch](budget-to-direct.patch) to the dual-budget release. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
+Use the current master branch for V11. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
 
 Qwen4Exp uses the original routed expert weights. It creates no hot expert replicas, performs no cache warmup and borrows no compute buffers for expert storage. Legacy cache size and CPU share arguments are ignored. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
 
@@ -21,7 +45,7 @@ Set `$env:LLAMA_GPU_PINNED_MIB = '16384'` or pass `-DGPU_PINNED_MIB=16384` with 
 
 Qwen4Exp defaults to `LLAMA_MEMORY_BUDGET=1`. The manager budgets physical RAM and each discrete GPU independently. L1 consumes VRAM while its backing K/V remains on the host. Windows shared GPU memory consumes RAM. With tiering enabled, device fitting and L1 use the larger of the device's `--fit-target` and `LLAMA_KV_DISK_VRAM_RESERVE_MIB`. On the server with automatic fitting, the defaults give 1024 MiB. Devices share the hot-row count of the most constrained GPU. Model placement remains fixed after initialization. Runtime pressure controls L1, L2 and L3 with `LLAMA_KV_DISK_ENABLE=1`.
 
-When the new cap is unset, `LLAMA_MOE_PIN_MAX_MIB=18432` limits automatic direct loading and mapped expert registration. Available RAM, future compute buffers measured during fitting, K/V working sets, existing registrations and backend limits can reduce the eligible amount. On Windows, the mapped registration cap is divided among the backend's participating devices. Zero disables both automatic paths. Explicit `-lm dio` and `-lm none` still request host buffers. Set `LLAMA_MEMORY_BUDGET=0` to restore the previous policy.
+When the new cap is unset, `LLAMA_MOE_PIN_MAX_MIB=18432` limits automatic direct loading, mapped expert registration and direct I/O weight pinning with retries enabled. Available RAM, future compute buffers measured during fitting, K/V working sets, existing registrations and backend limits can reduce the eligible amount. On Windows, the mapped registration cap is divided among the backend's participating devices. Zero disables both automatic paths. Explicit `-lm dio` and `-lm none` still request host buffers. Set `LLAMA_MEMORY_BUDGET=0` to restore the previous policy.
 
 Check `Memory budget` logs for fitting, registration and loaded buffer sizes. Mapped buffers and paged history describe address ranges. Check `QSA tier total` for resident K/V. The `MoE shared` line separates shared expert weights from routed expert pin statistics. `-ot ".ffn_.*_exps.=CPU"` leaves `_shexp` weights with their layers. A positive `layers` equal to `gpu_layers` confirms discrete device buffers for all shared layers. Host buffers include CUDA_Host. These are storage locations, independent of individual kernel placement.
 
@@ -142,7 +166,7 @@ $env:LLAMA_QSA_HOT_PACK = '0'
 
 ### How the tier works
 
-* A grouped list covers up to eight queries. When a layer cannot fit the padded lists, it processes smaller sets of queries and joins their outputs in order. The FFN and expert microbatch stay intact. Each layer uses at most 32 attention chunks. A single list that cannot fit or a plan needing more chunks retains the CPU fallback. The mask path also stays on the host for tiered KV. With compact lists, block size 4 and budget 2048, eight worst-case queries need 16640 slots after alignment. For ten layers with two 256-wide KV heads and Q4_0, this reserves about 91.4 MiB of hot K/V in total.
+* A grouped list covers up to eight queries. When a layer cannot fit the padded lists, it processes smaller sets of queries and joins their outputs in order. The FFN and expert microbatch stay intact. V7 through V10 allowed 32 attention chunks per layer. V11 defaults to 64. A single list that cannot fit or a plan needing more chunks retains the CPU fallback. The mask path also stays on the host for tiered KV. With compact lists, block size 4 and budget 2048, eight worst-case queries need 16640 slots after alignment. For ten layers with two 256-wide KV heads and Q4_0, this reserves about 91.4 MiB of hot K/V in total.
 * On supported NVIDIA CUDA backends, packing batches fragmented destination ranges into records of a 32-bit slot and the original K/V bytes. The upload and scatter share the attention stream. One contiguous destination range keeps the direct copies. Each enabled device uses one shared 4 MiB scratch buffer. The shared host staging area has room for one slot number per hot row. An unavailable scatter operation or incompatible row width keeps direct copies. A fill with misses still waits for the backend before sharing staging with another fill.
 * `QSA sample` gives the largest padded query count per row attention in `max_chunk_queries`. `QSA hot timing` counts fills across layers and chunks, separating single-token and multi-token inputs. `copies` counts hot upload calls. `scatters` counts packed launches. Add `slot_bytes` to `copied_bytes` to include slot metadata. `plan_submit_ms` covers CPU lookup, packing and submission. `wait_ms` covers the existing synchronization. Set LLAMA_QSA_LOG_EVERY to 0 to disable timing and samples.
 * `MoE pin` reports routed weights. Expect `cache=0 replica_mib=0 borrowed_bytes=0` across the fields.
@@ -337,6 +361,11 @@ Edit [settings.cmake](settings.cmake) or add overrides before `-P`. Command-line
 | KV_HOT_SPLIT | ON | Split oversized QSA row attention when hot rows are enabled. |
 | KV_HOT_PACK | OFF | Pack fragmented KV uploads on compatible CUDA devices. |
 | QSA_LOG_EVERY | 32 | Microbatches between runtime samples. Set 0 for startup and shutdown only. |
+| QSA_PROFILE_EVERY | 0 | Synchronize and time selected operators every N single-token steps. |
+| CPU_MOE_DECODE | OFF | Schedule single-token expert row tiles in one CPU work queue. |
+| GPU_PIN_RETRY | ON | Retry CUDA host weight allocations with smaller groups of whole tensors. |
+| QSA_ACTIVE_BOUND | ON | Bound hot-row placement by the padded range of physical KV cells. OFF restores the reserved-context bound. |
+| QSA_MAX_CHUNKS | 64 | Maximum prompt attention chunks used when hot rows cannot hold one whole batch. Set 32 for the previous limit. |
 | COMPACT_ROWS | ON | Reduce padding for grouped prompt row lists on Qwen4Exp. |
 | GPU_PINNED_MIB | unset | CUDA host pool in MiB per model. Use 0 to disable it. |
 | BLOCK_SIZE | 0 | Native QSA pools at 0. Choose 64 or 128 for block retrieval. |
