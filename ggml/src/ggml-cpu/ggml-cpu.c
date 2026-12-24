@@ -1595,6 +1595,8 @@ UseGgmlGemm2:;
 
 // ggml_compute_forward_mul_mat_id
 
+static bool ggml_cpu_moe_decode = false;
+
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
 
 struct mmid_row_mapping {
@@ -1606,8 +1608,6 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
-    const struct ggml_tensor * ids,
-    const int64_t cur_a,
     const int64_t ir0_start,
     const int64_t ir0_end,
     const int64_t ir1_start,
@@ -1637,7 +1637,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
                 const int64_t _i12 = ir1; // logical row index for this expert
 
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
+                struct mmid_row_mapping row_mapping = matrix_rows[_i12];
                 const int id       = row_mapping.i1; // selected expert index
 
                 const int64_t  i11 = id % ne11;
@@ -1830,6 +1830,33 @@ static void ggml_compute_forward_mul_mat_id(
 #endif
     }
 
+    // A single token already lists the active experts. Share one work queue across them.
+    if (ggml_cpu_moe_decode && !params->use_ref && ids->ne[1] == 1 && n_ids <= 16 && n_as >= 16 && ne01 >= 64 && ne01 <= INT32_MAX) {
+        const void * wdata = src1->type == vec_dot_type ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const int64_t tiles = (ne01 + 63)/64;
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+        for (int tile = ith; tile < n_ids*tiles; tile = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const int id = (int) (tile/tiles);
+            const int64_t lo = 64*(tile%tiles);
+            const int64_t hi = MIN(lo + 64, ne01);
+            const int32_t expert = *(const int32_t *) ((const char *) ids->data + id*ids->nb[0]);
+            GGML_ASSERT(expert >= -1 && expert < n_as);
+            if (expert == -1) {
+                memset((char *) dst->data + id*nb1 + lo*nb0, 0, (hi - lo)*nb0);
+                continue;
+            }
+            const struct mmid_row_mapping row = {id, 0};
+            ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, lo, hi, 0, 1,
+                    (const char *) src0->data + expert*nb02, &row, row_size, src1_cont, wdata);
+        }
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
+
     if (ith == 0) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
@@ -1913,9 +1940,9 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, src0, src1,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, &MMID_MATRIX_ROW(cur_a, 0), row_size, src1_cont, wdata
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -4175,6 +4202,8 @@ void ggml_cpu_init(void) {
             ggml_cpu_qsa_decode = env == NULL || strcmp(env, "0") != 0;
             env = getenv("GGML_CPU_QSA_BATCH");
             ggml_cpu_qsa_batch = env == NULL || strcmp(env, "0") != 0;
+            env = getenv("GGML_CPU_MOE_DECODE");
+            ggml_cpu_moe_decode = env != NULL && strcmp(env, "1") == 0;
         }
 
         is_first_call = false;
