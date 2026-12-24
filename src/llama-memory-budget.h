@@ -18,6 +18,7 @@ struct llama_memory_budget {
     uint32_t fit_kv_mib = 0;
     uint32_t moe_pin_max_mib = 18432;
     bool gpu_pin_explicit = false;
+    bool gpu_pin_retry = false;
     size_t pending_compute = 0;
 
     static size_t bytes(uint64_t size_mib) {
@@ -64,7 +65,7 @@ struct llama_memory_budget {
         return { spill, reserve, add(add(weights, context - spill), add(compute, reserve)) };
     }
 
-    // With an explicit pool the loader can split host tensors between CUDA_Host and CPU.
+    // Keep paged KV and pending compute outside the host weight pin budget.
     size_t pin_room(size_t used, size_t available, size_t pending) const {
         return std::min(remaining(bytes(moe_pin_max_mib), used), remaining(available, add(host_margin(ram_reserve_mib || fit_kv_mib), pending)));
     }

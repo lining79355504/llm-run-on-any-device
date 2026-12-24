@@ -1,6 +1,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-impl.h"
+#include "../src/llama-host-pin.h"
 #include "../src/llama-kv-tier.h"
 #include "../src/llama-moe-cache.h"
 #include "../ggml/src/ggml-backend-impl.h"
@@ -131,6 +132,49 @@ static void test_memory_budget() {
     GGML_ASSERT(tier.hot_rows(0, 1024, false) == 1024);
 }
 
+static void test_pin_chunks(size_t limit, bool null_failure) {
+    ggml_backend_buffer_type host = *ggml_backend_cpu_buffer_type();
+    struct options { size_t limit; bool null_failure; } opts = {limit, null_failure};
+    host.context = &opts;
+    host.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) -> ggml_backend_buffer_t {
+        const auto & opts = *static_cast<options *>(type->context);
+        if (bytes > opts.limit && opts.null_failure) {
+            return nullptr;
+        }
+        auto * buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), bytes);
+        if (bytes <= opts.limit) {
+            buf->buft = type;
+        }
+        return buf;
+    };
+
+    ggml_context_ptr ctx(ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }));
+    std::vector<ggml_tensor *> weights, pageable;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    for (int i = 0; i < 8; ++i) {
+        weights.push_back(ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 1024));
+    }
+    const auto stats = llama_alloc_pinned_chunks(&host, weights, bufs, pageable);
+    if (limit == 0) {
+        GGML_ASSERT(stats.pinned == 0 && stats.attempts == 6 && stats.failures == 6);
+        GGML_ASSERT(pageable == weights && bufs.empty());
+        for (auto * t : weights) {
+            GGML_ASSERT(!t->data && !t->buffer);
+        }
+        return;
+    }
+    GGML_ASSERT(stats.pinned == 8192 && pageable.empty());
+    GGML_ASSERT(stats.failures == (limit == 2048 ? 2 : 0));
+    GGML_ASSERT(bufs.size() == 8192/limit && stats.attempts == bufs.size() + stats.failures);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        GGML_ASSERT(ggml_backend_buffer_get_type(weights[i]->buffer) == &host);
+        memset(weights[i]->data, (int) i, 1024);
+    }
+    for (size_t i = 0; i < weights.size(); ++i) {
+        GGML_ASSERT(static_cast<uint8_t *>(weights[i]->data)[1023] == i);
+    }
+}
+
 static void test_pin_budget() {
     llama_hparams hp = {};
     hp.budget.ram_reserve_mib = 1024;
@@ -250,6 +294,10 @@ static void test_io(uint32_t batch_kib, bool mapped) {
 int main() {
     test_memory_budget();
     test_pin_budget();
+    test_pin_chunks(8192, false);
+    test_pin_chunks(2048, false);
+    test_pin_chunks(2048, true);
+    test_pin_chunks(0, false);
     test_io(0, false);
     test_io(256, false);
     test_io(256, true);

@@ -709,10 +709,11 @@ llama_context::llama_context(
                 tier->set_moe(mapped);
             }
             log_memory_pools(model, memory_breakdown(), paged, mapped);
-            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f hot_split=%d pack_requested=%d\n",
+            LLAMA_LOG_INFO("QSA config: arch=%s block=%u budget=%u hot_requested=%u row_lists=%s compact=%d log_every=%u moe_cache=%.1f MiB cpu_share=%.2f hot_split=%d pack_requested=%d active_bound=%d max_chunks=%u profile_every=%u\n",
                     llm_arch_name(model.arch), hparams.indexer_kpool, hparams.indexer_top_k, hparams.qsa_hot_rows,
                     rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
-                    cparams.moe_cache_cpu_share, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack);
+                    cparams.moe_cache_cpu_share, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack,
+                    (int) hparams.qsa_active_bound, hparams.qsa_max_chunks, hparams.qsa_profile_every);
             if (!hparams.indexer_kpool) {
                 LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
             } else if (!tier) {
@@ -2223,6 +2224,65 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// The eval callback synchronizes each observed range, so only install it on sampled steps.
+struct llama_qsa_profile {
+    ggml_backend_sched_t sched;
+    std::unordered_map<ggml_tensor *, int64_t *> ends;
+    int64_t moe_cpu = 0, moe_gpu = 0, fa = 0, gdn = 0, index = 0;
+    int64_t start = 0;
+    unsigned nodes = 0;
+
+    llama_qsa_profile(ggml_backend_sched_t sched, ggml_cgraph * gf) : sched(sched) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            auto * t = ggml_graph_node(gf, i);
+            int first = i;
+            switch (t->op) {
+                case GGML_OP_MUL_MAT_ID: {
+                    auto * backend = ggml_backend_sched_get_tensor_backend(sched, t);
+                    const bool gpu = backend && ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+                    ends[t] = gpu ? &moe_gpu : &moe_cpu;
+                } break;
+                case GGML_OP_FLASH_ATTN_EXT:  ends[t] = &fa;  break;
+                case GGML_OP_GATED_DELTA_NET: ends[t] = &gdn; break;
+                case GGML_OP_LIGHTNING_INDEXER:
+                    ends[t] = &index;
+                    // Keep the fused CPU gather and indexer in the same range.
+                    if (i >= 2 && ggml_graph_node(gf, i - 2)->op == GGML_OP_GET_ROWS && ggml_graph_node(gf, i - 1)->op == GGML_OP_RESHAPE) {
+                        first -= 2;
+                    }
+                    break;
+                default: continue;
+            }
+            // End the preceding range before starting this timer.
+            if (first > 0) {
+                ends.emplace(ggml_graph_node(gf, first - 1), nullptr);
+            }
+        }
+        ggml_backend_sched_set_eval_callback(sched, observe, this);
+    }
+
+    ~llama_qsa_profile() {
+        ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    }
+
+    static bool observe(ggml_tensor * t, bool ask, void * data) {
+        auto & p = *static_cast<llama_qsa_profile *>(data);
+        const auto it = p.ends.find(t);
+        if (it == p.ends.end()) {
+            return false;
+        }
+        if (it->second) {
+            if (ask) {
+                p.start = ggml_time_us();
+            } else {
+                *it->second += ggml_time_us() - p.start;
+                ++p.nodes;
+            }
+        }
+        return true;
+    }
+};
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && model.hparams.qsa_disk && static_cast<llama_memory_hybrid_idx *>(memory.get())->rebalance_hot(sched.get())) {
         gf_res_prev_active = nullptr;
@@ -2299,7 +2359,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status;
+    const uint32_t profile_every = model.hparams.qsa_profile_every;
+    if (profile_every && !cparams.cb_eval && mctx && ubatch.n_tokens == 1 && ++qsa_profile_count == profile_every) {
+        qsa_profile_count = 0;
+        llama_qsa_profile p(sched.get(), res->get_gf());
+        const int64_t start = ggml_time_us();
+        status = graph_compute(res->get_gf(), false);
+        if (status == GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_INFO("QSA profile: sync=1 nodes=%u graph_ms=%.3f moe_cpu_ms=%.3f moe_gpu_ms=%.3f fa_ms=%.3f gdn_ms=%.3f index_ms=%.3f\n",
+                    p.nodes, (ggml_time_us() - start)/1000.0, p.moe_cpu/1000.0, p.moe_gpu/1000.0,
+                    p.fa/1000.0, p.gdn/1000.0, p.index/1000.0);
+        }
+    } else {
+        status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3410,7 +3484,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // Each extra QSA chunk has its own views, hot fill, attention and output join.
     if (model.hparams.qsa_hot_split && cparams.n_ubatch > 1) {
-        const uint32_t chunks = std::min(cparams.n_ubatch, llama_memory_hybrid_idx_context::max_qsa_chunks);
+        const uint32_t chunks = std::min(cparams.n_ubatch, model.hparams.qsa_max_chunks);
         for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
             if (model.hparams.dsv4_compress_ratios[il]) {
                 res += 16u*(chunks - 1);

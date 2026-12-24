@@ -1403,7 +1403,9 @@ void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_
     struct placement {
         int gpu = 0, total = 0;
     } fa, rows, index, moe;
-    int64_t list_slots = 0, max_queries = 0;
+    struct row_stats {
+        int64_t slots = 0, queries = 0;
+    } device, host;
     for (int j = 0; j < ggml_graph_n_nodes(gf); ++j) {
         auto * node = ggml_graph_node(gf, j);
         if (node->op != GGML_OP_FLASH_ATTN_EXT && node->op != GGML_OP_LIGHTNING_INDEXER && node->op != GGML_OP_MUL_MAT_ID) {
@@ -1416,8 +1418,9 @@ void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_
             count(fa);
             if (node->src[5]) {
                 count(rows);
-                list_slots = std::max(list_slots, ggml_nelements(node->src[5]));
-                max_queries = std::max(max_queries, node->src[0]->ne[1]*node->src[0]->ne[3]);
+                auto & stats = gpu ? device : host;
+                stats.slots = std::max(stats.slots, ggml_nelements(node->src[5]));
+                stats.queries = std::max(stats.queries, node->src[0]->ne[1]*node->src[0]->ne[3]);
             }
         } else if (node->op == GGML_OP_LIGHTNING_INDEXER) {
             count(index);
@@ -1429,13 +1432,15 @@ void llama_memory_hybrid_idx_context::log_qsa(const llama_ubatch & ubatch, ggml_
         return;
     }
     const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
-    const int64_t bound = std::min<int64_t>(list_slots, mem->get_mem_attn()->get_size());
+    // CPU-only layers retain their unsplit lists even when GPU layers fit in chunks.
+    const auto & stats = rows.gpu ? device : host;
+    const int64_t bound = std::min<int64_t>(stats.slots, qsa_cell_bound());
     const char * hot = !mem->hparams_idx.qsa_hot_rows ? "off" : !capacity ? "unavailable" :
             !rows.total ? "no_row_list" : bound > capacity ? "cpu_over_capacity" : "fits";
     LLAMA_LOG_INFO("QSA sample: ubatch=%u seq=%d last_visible=%u blocks=%u/%u tail=%u logical_selected=%u skipped=%.2f%% "
-            "gpu_nodes/total: FA=%d/%d rows=%d/%d index=%d/%d MM_ID=%d/%d list_slots=%" PRId64 " hot=%s bound=%" PRId64 " capacity=%" PRId64 " max_chunk_queries=%" PRId64 "\n",
+            "gpu_nodes/total: FA=%d/%d rows=%d/%d index=%d/%d MM_ID=%d/%d list_slots=%" PRId64 " hot=%s bound=%" PRId64 " capacity=%" PRId64 " max_chunk_queries=%" PRId64 " cell_bound=%u host_list_slots=%" PRId64 "\n",
             ubatch.n_tokens, ubatch.seq_id[i][0], visible, pools, visible/block, visible%block, selected, 100.0*(visible - selected)/visible,
-            fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, list_slots, hot, bound, capacity, max_queries);
+            fa.gpu, fa.total, rows.gpu, rows.total, index.gpu, index.total, moe.gpu, moe.total, stats.slots, hot, bound, capacity, stats.queries, qsa_cell_bound(), host.slots);
 }
 
 bool llama_memory_hybrid_idx_context::finish_tier() const {
@@ -1443,10 +1448,17 @@ bool llama_memory_hybrid_idx_context::finish_tier() const {
     return !tier || tier->finish();
 }
 
+uint32_t llama_memory_hybrid_idx_context::qsa_cell_bound() const {
+    // Groups can repeat the same cell. The padded physical range bounds all distinct ids
+    // and is already part of the graph reuse check. Reserve still sees the full cache.
+    const auto & hp = mem->hparams_idx;
+    return hp.qsa_hot_split && hp.qsa_active_bound ? get_idx()->get_n_kv() : mem->get_mem_attn()->get_size();
+}
+
 uint32_t llama_memory_hybrid_idx_context::qsa_prompt_group() const {
     const auto & hp = mem->hparams_idx;
     const int64_t capacity = mem->hot.empty() ? 0 : mem->hot.begin()->second->k->ne[2];
-    if (!hp.qsa_hot_split || !capacity || capacity >= mem->get_mem_attn()->get_size()) {
+    if (!hp.qsa_hot_split || !capacity || capacity >= qsa_cell_bound()) {
         return 8;
     }
     const int64_t block = hp.indexer_kpool;
@@ -1470,12 +1482,12 @@ int64_t llama_memory_hybrid_idx_context::qsa_chunk_groups(int32_t il, const ggml
         return groups;
     }
     const int64_t capacity = it->second->k->ne[2];
-    if (capacity >= mem->get_mem_attn()->get_size() || ggml_nelements(rows) <= capacity) {
+    if (capacity >= qsa_cell_bound() || ggml_nelements(rows) <= capacity) {
         return groups;
     }
     const int64_t step = capacity/rows->ne[0];
     // Bound graph size. An oversized uncut list uses host K/V in prepare_qsa.
-    return step*max_qsa_chunks >= groups ? step : groups;
+    return step*mem->hparams_idx.qsa_max_chunks >= groups ? step : groups;
 }
 
 ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_context & g, int32_t il,
@@ -1497,8 +1509,7 @@ ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_cont
     }
 
     auto & cache = *it->second;
-    // Use the reserved context size so the prompt graph does not change as the history grows.
-    if (std::min<int64_t>(ggml_nelements(rows), mem->get_mem_attn()->get_size()) > cache.k->ne[2]) {
+    if (std::min<int64_t>(ggml_nelements(rows), qsa_cell_bound()) > cache.k->ne[2]) {
         return host_attention();
     }
 

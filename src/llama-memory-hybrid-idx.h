@@ -230,7 +230,7 @@ public:
     bool finish_tier() const;
     void log_qsa(const llama_ubatch & ubatch, ggml_backend_sched_t sched, ggml_cgraph * gf) const;
 
-    static constexpr uint32_t max_qsa_chunks = 32;
+    uint32_t qsa_cell_bound() const;
     uint32_t qsa_prompt_group() const;
     int64_t qsa_chunk_groups(int32_t il, const ggml_tensor * rows) const;
 

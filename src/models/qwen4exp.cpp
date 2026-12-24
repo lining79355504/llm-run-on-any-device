@@ -96,6 +96,16 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     }
     if (arch == LLM_ARCH_QWEN4EXP) {
         hparams.qsa_log_every = qwen4exp_retrieval_param("LLAMA_QSA_LOG_EVERY", 32);
+        hparams.qsa_profile_every = qwen4exp_retrieval_param("LLAMA_QSA_PROFILE_EVERY");
+        hparams.qsa_max_chunks = qwen4exp_retrieval_param("LLAMA_QSA_MAX_CHUNKS", 64);
+        if (hparams.qsa_max_chunks == 0 || hparams.qsa_max_chunks > 64) {
+            throw std::invalid_argument("LLAMA_QSA_MAX_CHUNKS must be in [1, 64]");
+        }
+        const uint32_t active_bound = qwen4exp_retrieval_param("LLAMA_QSA_ACTIVE_BOUND", 1);
+        if (active_bound > 1) {
+            throw std::invalid_argument("LLAMA_QSA_ACTIVE_BOUND must be 0 or 1");
+        }
+        hparams.qsa_active_bound = active_bound != 0;
         const uint32_t compact = qwen4exp_retrieval_param("LLAMA_QSA_COMPACT_ROWS", 1);
         if (compact > 1) {
             throw std::invalid_argument("LLAMA_QSA_COMPACT_ROWS must be 0 or 1");
@@ -112,6 +122,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         hparams.budget.enabled = manage != 0;
         if (manage) {
             auto & budget = hparams.budget;
+            const uint32_t retry = qwen4exp_retrieval_param("LLAMA_GPU_PIN_RETRY", 1);
+            if (retry > 1) {
+                throw std::invalid_argument("LLAMA_GPU_PIN_RETRY must be 0 or 1");
+            }
+            budget.gpu_pin_retry = retry != 0;
             budget.gpu_pin_explicit = std::getenv("LLAMA_GPU_PINNED_MIB") != nullptr;
             budget.moe_pin_max_mib = qwen4exp_retrieval_param(budget.gpu_pin_explicit ? "LLAMA_GPU_PINNED_MIB" : "LLAMA_MOE_PIN_MAX_MIB", 18432);
         }

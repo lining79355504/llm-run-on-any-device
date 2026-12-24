@@ -378,6 +378,9 @@ struct llama_hparams {
     llama_memory_budget budget;
     uint32_t qsa_prefetch_mib_s = 0;
     uint32_t qsa_log_every = 0;
+    uint32_t qsa_profile_every = 0;
+    uint32_t qsa_max_chunks = 64;
+    bool qsa_active_bound = true;
     bool qsa_hot_split = false;
     bool qsa_hot_pack = false;
     bool qsa_compact_rows = false;

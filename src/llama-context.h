@@ -373,6 +373,7 @@ private:
     std::unique_ptr<llama_moe_host> moe_host;
 
     uint32_t qsa_log_countdown = 0;
+    uint32_t qsa_profile_count = 0;
     bool qsa_log_single = false;
     bool qsa_log_pending = false;
 

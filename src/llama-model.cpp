@@ -3,6 +3,7 @@
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
+#include "llama-host-pin.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
@@ -1887,9 +1888,13 @@ static ggml_backend_buffer_t allocate_host_weights(
     const size_t alignment = ggml_backend_buft_get_alignment(host);
     const size_t available = llama_get_memory_available();
     size_t room = model.cuda_host_type() == host ? budget.pin_room(model.host_pinned.load(), available, 0) : 0;
-    std::vector<ggml_tensor *> weights, pinned, pageable;
+    std::vector<ggml_tensor *> weights, pinned, pageable, views;
     for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-        weights.push_back(t);
+        if (t->view_src && !t->buffer) {
+            views.push_back(t);
+        } else if (!t->data && !t->view_src) {
+            weights.push_back(t);
+        }
     }
     std::stable_sort(weights.begin(), weights.end(), [&](const ggml_tensor * a, const ggml_tensor * b) {
         return model.host_pin_priority(a) < model.host_pin_priority(b);
@@ -1903,7 +1908,12 @@ static ggml_backend_buffer_t allocate_host_weights(
             pageable.push_back(t);
         }
     }
-    if (!pinned.empty()) {
+    if (budget.gpu_pin_retry) {
+        const auto stats = llama_alloc_pinned_chunks(host, pinned, bufs, pageable);
+        model.host_pinned += stats.pinned;
+        LLAMA_LOG_INFO("Memory budget: pool=RAM stage=pin_chunks attempts=%zu failures=%zu pinned_mib=%.3f pageable_tensors=%zu limit_mib=%u\n",
+                stats.attempts, stats.failures, stats.pinned/1048576.0, pageable.size(), budget.moe_pin_max_mib);
+    } else if (!pinned.empty()) {
         auto * buf = ggml_backend_buft_alloc_buffer_n(host, pinned.data(), (int) pinned.size());
         if (!buf) {
             return nullptr;
@@ -1914,12 +1924,23 @@ static ggml_backend_buffer_t allocate_host_weights(
                 model.host_pinned += GGML_PAD(ggml_backend_buft_get_alloc_size(host, t), alignment);
             }
         }
-        if (pageable.empty()) {
-            return buf;
-        }
         bufs.emplace_back(buf);
     }
-    return ggml_backend_buft_alloc_buffer_n(ggml_backend_cpu_buffer_type(), pageable.data(), (int) pageable.size());
+    if (!pageable.empty()) {
+        bufs.emplace_back(ggml_backend_buft_alloc_buffer_n(ggml_backend_cpu_buffer_type(), pageable.data(), (int) pageable.size()));
+    }
+    if (bufs.empty() || !bufs.back()) {
+        return nullptr;
+    }
+    for (auto * view : views) {
+        if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+    }
+    // The caller takes ownership of the last buffer.
+    auto * last = bufs.back().release();
+    bufs.pop_back();
+    return last;
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -2170,7 +2191,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
-            } else if (hparams.budget.gpu_pin_explicit && std::strcmp(ggml_backend_buft_name(buft), "CUDA_Host") == 0) {
+            } else if ((hparams.budget.gpu_pin_explicit || (hparams.budget.gpu_pin_retry && params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO)) &&
+                    std::strcmp(ggml_backend_buft_name(buft), "CUDA_Host") == 0) {
                 buf = allocate_host_weights(*this, ctx, buft, bufs);
             } else {
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
