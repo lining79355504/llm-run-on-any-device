@@ -811,9 +811,9 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
 
-            // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
-            // but is still wrong for cases like --no-kv-offload.
-            ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            // Only hot row attention follows the promoted projection. HC and PLE keep their layer device.
+            const bool hot_rows = probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS && model.hparams.qsa_hot_rows;
+            ggml_backend_dev_t device_layer = hot_rows ? model.dev_attn(node.il) : model.dev_layer(node.il);
 
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
@@ -3837,15 +3837,17 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
-        if (ubatch.n_tokens < 32 || full_offload) {
-            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
-                const auto & dev_layer = model.dev_layer(il);
-                for (const auto & backend : backends) {
-                    if (ggml_backend_get_device(backend.get()) == dev_layer) {
-                        if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
-                        }
-                    }
+        // Keep the wide residual streams with HC. Only the mixed stream needs to cross devices.
+        const bool mixed_hc = il >= 0 && model.qwen4_cuda_priority() &&
+                (strcmp(name, "hc_mixed") == 0 || strcmp(name, "hc_combine") == 0) &&
+                ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool layer_boundary = il != -1 && (ubatch.n_tokens < 32 || full_offload) &&
+                (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0);
+        if (layer_boundary || mixed_hc) {
+            const auto & dev_layer = model.dev_layer(il);
+            for (const auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == dev_layer && ggml_backend_supports_op(backend.get(), cur)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
                 }
             }
         }

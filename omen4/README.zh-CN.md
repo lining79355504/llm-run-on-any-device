@@ -10,7 +10,7 @@
 
 安装 Git、CMake 3.21 或更新版本、Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 NVIDIA 驱动。安装带 Visual Studio 集成且支持 `sm_61` 的 CUDA Toolkit 12.x。CUDA 13 已移除 Pascal 的离线编译支持。`nvidia-smi` 显示的驱动兼容版本和 `nvcc` 版本可能不同。
 
-在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。已有仓库用 `git pull --ff-only origin master` 更新。V11 使用当前分支的源码，历史补丁和旧 ZIP 仅供回溯。
+在仓库根目录打开 PowerShell。首次使用时执行 `git clone https://github.com/lining79355504/llm-run-on-any-device.git` 和 `Set-Location llm-run-on-any-device`。已有仓库用 `git pull --ff-only origin master` 更新。V12 使用当前分支的源码，历史补丁和旧 ZIP 仅供回溯。
 
 ```powershell
 cmake --version
@@ -56,6 +56,7 @@ $env:LLAMA_GPU_PIN_RETRY = '1'
 $env:LLAMA_QSA_HOT_PACK = '0'
 $env:LLAMA_QSA_LOG_EVERY = '16'
 $env:LLAMA_MEMORY_BUDGET = '1'
+$env:LLAMA_QWEN4_CUDA_PRIORITY = '1'
 $env:LLAMA_GPU_PINNED_MIB = '16384'
 $env:GGML_CUDA_NO_PINNED = '0'
 $env:GGML_CUDA_REGISTER_HOST = '1'
@@ -77,7 +78,7 @@ $env:LLAMA_MOE_CACHE_FIT_KV_MIB = '1024'
   -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
   -t 4 -c $ctx -b 128 -ub 32 -np 1 --host 127.0.0.1 --port 11435 `
   --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 2>&1 |
-  Tee-Object -FilePath .\omen-v11.log
+  Tee-Object -FilePath .\omen-v12.log
 ```
 
 另开一个 PowerShell 窗口，确认 `/health` 返回正常，再发送一个短请求。
@@ -91,6 +92,49 @@ $result.timings
 ```
 
 用 Ctrl+C 停止服务。首次排查时可将 `$ctx` 改为 `32768`，重新执行 `& $server` 开头的整条命令。调整环境变量后也要重启。需要局域网访问时可改为 `--host 0.0.0.0`，同时设置访问控制并限制防火墙的来源地址。示例默认只监听本机。
+
+### V12 先看放置和显存，再测速度
+
+单卡 CUDA、Qwen4Exp MoE、`LLAMA_MEMORY_BUDGET=1`、`--moe-cache-fit -fit on`、非零 `-ngl` 时，默认开启 `LLAMA_QWEN4_CUDA_PRIORITY=1`。多卡、张量并行、其他后端和 `-ngl 0` 继续走原路径。设为 `0` 可只关闭优先放置，保留原来的显存拟合。改完重启服务。
+
+1. 先尝试全部主干层的共享专家、Router、QSA 投影及索引器权重、GDN 权重。显存紧张时，优先保留全部共享专家和 Router，Attention/GDN 从最后一层向前试放。连共享专家和 Router 都放不下时，恢复普通按层拟合，必要时退回 CPU。
+2. 对每种放置重新测量模型、上下文和工作区。`-ngl` 限制常规卸载的层数，普通层仍从输出端往前放。输出头、HC 和 PLE 保持原有分配规则。显式 `-ot` 优先，`.ffn_.*_exps.=CPU` 只匹配路由专家。MTP 额外块不参与主干优先级。保留原来的命令并不保证相同的 `effective_ngl`。
+3. 开启 KV 卸载时，GDN 状态和启用的 QSA 热行跟随实际输出投影，仍受容量、设备支持和分层策略限制。单流热行模式下历史 K/V 和索引仍由主存侧管理，索引打分和 Top-K 可以在 CPU 上执行。普通完整 KV 保留原按层策略。每个权重只有一份，预算已包含优先组。
+
+**按 V10 实机日志估算**　该 IQ4_XS 分片混合使用不同精度。按共享专家实占、未加载的同构 QSA 块张量大小、GDN 维度和已加载总量交叉核算，主要投影按 Q8_0 估计。下面是基础模型权重，未含缓冲区对齐、适配器和运行时状态。
+
+| 权重 | 原 GPU 层数 | 全放入显存 | 相对原放置新增 |
+| --- | ---: | ---: | ---: |
+| 共享专家 | 25 / 40 | 127.81 MiB | 47.93 MiB |
+| Router | 25 / 40 | 80.00 MiB | 30.00 MiB |
+| QSA 含索引器投影 | 7 / 10 | 301.28 MiB | 90.38 MiB |
+| GDN | 18 / 30 | 1,027.76 MiB | 411.10 MiB |
+| 合计 | | **1,536.85 MiB** | **579.42 MiB** |
+
+原先 `effective_ngl=27` 含输出和一个未加载的 MTP 位置，主干普通卸载为 25 层。若保留相同的普通层，模型显存从 1,692.8 增至约 2,272.2 MiB。单路 Q4_0 每行 K/V 合计 576 字节，16,640 个热槽补 3 层约需 27.4 MiB，另 12 层 GDN 状态约需 25.1 MiB。10 层热槽若改用 40,960 行，合计占 225 MiB。
+
+按当时的 3,357.4 MiB 可用显存、101.7 MiB 原上下文、453.3 MiB 拟合工作区、1,024 MiB 预留和 64 MiB 保护余量，保持原 27 层再补齐这些权重和状态，预计差约 **610 MiB**。实际工作区会随放置和微批变化。若优先组没有放全，先把 `-ub 512` 调为 `128` 重新估算。也可单独比较 `--fit-target 768`。另一项对照是把 `-ot` 的值改为 `'.ffn_.*_exps.=CPU,^output\.weight$=CPU'`，让输出头回主存，预计可让出约 515 MiB，逐词解码可能变慢。请分别对比预填与解码速度。
+
+**只预估，不加载权重数据**　设置上面的模型路径和环境变量，停止占用显存的旧服务，使用与目标服务相同的上下文、批次、KV 和预留参数。工具读取 GGUF 元数据并模拟分配。输出表的三列依次为模型、上下文、工作区 MiB。`estimate` 为预计放置，尚未计入 LoRA 和驱动变化。
+
+```powershell
+& '.\build-cuda\bin\Release\llama-fit-params.exe' -m $model -ctk q4_0 -ctv q4_0 -fa on `
+  -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
+  -t 4 -c $ctx -b 128 -ub 32 -np 1 --fit-print on -lv 4 2>&1 |
+  Select-String 'stage=placement|stage=fit|estimate MoE shared|estimate Qwen4|^CUDA0 |^Host '
+```
+
+**启动后确认**　`stage=placement` 记录 `requested_ngl`、`effective_ngl` 和计划。`priority=full` 表示尝试完整主干，`partial` 只优先 `trunk_target` 个主干层及全部共享专家和 Router，`fallback` 退回普通拟合。显式覆盖和算子支持会影响实际结果。以加载后不带 `estimate` 的 `MoE shared`、`Qwen4 router`、`Qwen4 QSA`、`Qwen4 GDN` 为准，分别应为 40、40、10、30 个 `gpu_layers`。`Qwen4 priority weights` 给出去重后的权重总量和各池 MiB。`CUDA_Host` 属于主存。`QSA sample` 反映实际图节点放置，`index=0/10` 或 `MM_ID=0/120` 仍可能正常。
+
+**4 万输入对照**　下列两档都使用 16,640 行、无磁盘分层和相同预留。`tier_v11` 关闭 CUDA 优先，`tier_v12` 默认开启。要对照 40,960 行，改用 `"-DPROFILES=tier_v11_40k;tier_v12_40k"`。每档独立预填 40,000 个 token，结果查看 `rates.csv` 和 `cache.csv`。`check.cmake` 继续只测固定层数，生成的 `server.ps1` 使用 `-fit off`。
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_v11;tier_v12" `
+  -DCTX=250112 -DDEPTH=40000 -DGENERATE=128 -DTHREADS=4 -DLAYERS=99 `
+  -DBATCH=2048 -DUBATCH=512 -DKV_HOT_ROWS=16640 -DGPU_PINNED_MIB=16384 `
+  -DQWEN4_CUDA_PRIORITY=ON -DFIT_TARGET_MIB=1024 -DQSA_PROFILE_EVERY=0 `
+  -P omen4/compare.cmake
+```
 
 ### V11 在 4 万 token 下的复测
 
@@ -109,6 +153,7 @@ cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v11_40k `
 若希望直接用服务验证同样的输入规模，保留上面的环境变量，并改用以下设置。`LLAMA_QSA_HOT_ROWS=40960` 覆盖连续写入的 40,000 个输入和短回答。按实机 7 个 GPU QSA 层、每行 576 字节估计，热槽从约 64 MiB 增至 157.5 MiB。若 GPU 层数下降或显存紧张，可试 `16640` 加 `LLAMA_QSA_HOT_PACK=1`。较长会话超过热槽后仍按需替换，`40960` 不限制总上下文。
 
 ```powershell
+$env:LLAMA_QWEN4_CUDA_PRIORITY = '0'
 $env:LLAMA_QSA_HOT_ROWS = '40960'
 $env:LLAMA_KV_DISK_ENABLE = '0'
 $env:LLAMA_QSA_PROFILE_EVERY = '64'
@@ -119,7 +164,7 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
   Tee-Object -FilePath .\omen-v11-profile.log
 ```
 
-该服务只按实际请求长度计算。连续生成至少 64 个单 token 步后，检查 `QSA profile`。`graph_ms` 记录采样步的计算图执行时间，`moe_cpu_ms`、`moe_gpu_ms` 分别统计两端的 `MUL_MAT_ID`，`fa_ms`、`gdn_ms` 和 `index_ms` 分别统计 Flash Attention、Gated DeltaNet 和索引算子区间。`nodes` 是计时的目标节点数。各区间含同步开销，未覆盖输入准备、全部数据搬运和其余算子。外部程序已安装评估回调时跳过采样。**测吞吐前设 `$env:LLAMA_QSA_PROFILE_EVERY = '0'` 并重启。** 只改 `$env:GGML_CPU_MOE_DECODE = '1'` 即可单独对照 CPU 专家调度。
+上面关闭了 V12 优先放置以复现 V11，完成后将 `LLAMA_QWEN4_CUDA_PRIORITY` 设回 `1`。该服务只按实际请求长度计算。连续生成至少 64 个单 token 步后，检查 `QSA profile`。`graph_ms` 记录采样步的计算图执行时间，`moe_cpu_ms`、`moe_gpu_ms` 分别统计两端的 `MUL_MAT_ID`，`fa_ms`、`gdn_ms` 和 `index_ms` 分别统计 Flash Attention、Gated DeltaNet 和索引算子区间。`nodes` 是计时的目标节点数。各区间含同步开销，未覆盖输入准备、全部数据搬运和其余算子。外部程序已安装评估回调时跳过采样。**测吞吐前设 `$env:LLAMA_QSA_PROFILE_EVERY = '0'` 并重启。** 只改 `$env:GGML_CPU_MOE_DECODE = '1'` 即可单独对照 CPU 专家调度。
 
 ## 3. 启动参数怎么选
 
@@ -144,6 +189,7 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 
 | 环境变量 | 脚本设置 | 默认值 | 调整依据 |
 | --- | --- | --- | --- |
+| `LLAMA_QWEN4_CUDA_PRIORITY` | `QWEN4_CUDA_PRIORITY` | 1 | 单卡 CUDA 启用双池和自动拟合时，优先放置共享专家、Router 和 Attention/GDN。0 只按层放置。比较脚本仅 V12 档读取此项，`FIT_TARGET_MIB` 传给 `--fit-target`。 |
 | `LLAMA_MEMORY_BUDGET` | `MEMORY_BUDGET` | 1 | Qwen4Exp 统一管理主存和每张独显。0 切回上一版策略。磁盘分层独立开关。 |
 | `LLAMA_GPU_PINNED_MIB` | `GPU_PINNED_MIB` | 未设置 | 开启双池管理时优先使用该值，按模型限制 CUDA 锁页主存，示例为 16384 MiB。设 0 关闭该池，直接加载也受限。 |
 | `LLAMA_MOE_PIN_MAX_MIB` | `MOE_PIN_MAX_MIB` | 18432 | 未设置显式池时限制自动加载、映射注册和开启重试的 `-lm dio` 权重。`-lm none` 需要显式池才能限制。 |
@@ -199,7 +245,7 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 
 `--moe-cache-fit` 默认显存预留为 1,024 MiB，分层默认下限为 512 MiB，合并后是 1,024 MiB。若显存还有空间，可单独对照 `--fit-target 768`。留意 GPU 驱动、LoRA 和其他进程的额外分配。运行中分层 KV 可动态调整。
 
-**共享专家放在哪里**　`-ot ".ffn_.*_exps.=CPU"` 匹配路由专家。共享专家的四个张量为 `ffn_gate_inp_shexp`、`ffn_gate_shexp`、`ffn_up_shexp` 和 `ffn_down_shexp`，随各层正常分配。`-ngl 99` 且后端支持对应权重时，通常都落在独显，计入显存模型权重。它们不占路由专家缓存的槽位。检查 `MoE shared` 日志，`gpu_layers=layers` 且 `layers` 大于 0 表示所有共享专家权重都在独显缓冲区。`host_layers` 包括 CUDA_Host，`mixed_layers` 表示同层分布在不同内存类型，`other_layers` 是其余设备或未知情况。该行只统计基础模型权重，无法证明每个算子的执行设备或 WDDM 页的实时物理驻留。
+**共享专家放在哪里**　`-ot ".ffn_.*_exps.=CPU"` 匹配路由专家。共享专家的四个张量为 `ffn_gate_inp_shexp`、`ffn_gate_shexp`、`ffn_up_shexp` 和 `ffn_down_shexp`。V12 默认在单卡 CUDA 拟合时优先放入独显，关闭优先放置后随各层分配。它们不占路由专家缓存的槽位。检查 `MoE shared` 日志，`gpu_layers=layers` 且 `layers` 大于 0 表示所有共享专家权重都在独显缓冲区。`host_layers` 包括 CUDA_Host，`mixed_layers` 表示同层分布在不同内存类型，`other_layers` 是其余设备或未知情况。该行只统计基础模型权重，无法证明每个算子的执行设备或 WDDM 页的实时物理驻留。
 
 **测试范围**　[16 组锁页测试](pin-matrix.csv)使用 Apple M4 上的合成模型和模拟 CUDA 设备，覆盖 0、1、3、16 MiB 额度、主存不足、禁用锁页、注册或分配失败和常驻状态。两种加载方式各测 40,000 个输入 token 和 128 步解码，实际上下文容量 1,048,576。[逐轮记录](direct-regression.csv)中的每组 17,664 个采样 logits 与旧版逐字节一致。测试没有使用真实 35B 权重或 1050 Ti。
 
@@ -211,8 +257,8 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 
 ```powershell
 Get-ChildItem Env:GGML_CUDA_NO_PINNED,Env:GGML_CUDA_REGISTER_HOST -ErrorAction SilentlyContinue
-Select-String -Path .\omen-v11.log -Pattern 'Memory budget|MoE shared|MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
-Select-String -Path .\omen-v11.log -Pattern 'stage=pin|stage=weights|QSA pinned total|QSA tier total|eval time' | Select-Object -Last 12
+Select-String -Path .\omen-v12.log -Pattern 'Memory budget|MoE shared|Qwen4 |MoE pin|--load-mode|CUDA_Host model|failed to allocate|failed to register|QSA pinned policy|QSA pinned:|QSA config:'
+Select-String -Path .\omen-v12.log -Pattern 'stage=pin|stage=weights|QSA pinned total|QSA tier total|eval time' | Select-Object -Last 12
 ```
 
 | 日志 | 如何判断 |
@@ -221,7 +267,7 @@ Select-String -Path .\omen-v11.log -Pattern 'stage=pin|stage=weights|QSA pinned 
 | `MoE shared` | 看 `gpu_layers`、`host_layers`、`mixed_layers`、`gpu_mib` 和 `host_mib`。共享专家已在各池模型权重中统计。 |
 | `MoE pin fit` | CUDA 自动适配的加载计划。`available_mib` 为可用物理内存，0 表示未知。`required_mib` 为尝试直接分配所需的估算总量。`host_buffers=0` 时检查 `GGML_CUDA_NO_PINNED`，`explicit_mode=1` 表示命令行已固定加载方式。 |
 | `MoE pin: load_mode=...` | 按地址去重统计主存中的路由专家。`cuda_host_mib` 为实际分到 `CUDA_Host` 的权重，`registered_mib` 为本上下文成功原地注册的映射权重。二者相加后和 `host_experts_mib` 比较。`other_host_mib` 为剩余部分。它们不含 KV、工作区和其他模型权重。 |
-| `stage=placement` | 显存预算触发减层时显示 `requested_ngl` 和 `effective_ngl`。 |
+| `stage=placement` | 显示普通层数上限、实际普通层数和优先放置目标。 |
 | `stage=pin_chunks` | 每个 CUDA 权重上下文的申请次数、失败次数、实际锁页 MiB 和普通主存张量数。切块后重试成功仍会保留首次失败记录。总量看 `stage=weights`。 |
 | `stage=weights` | `fixed_pinned_mib`、`routed_pinned_mib`、`input_pinned_mib` 分别统计已锁页的固定权重、路由专家和独立输入嵌入。 |
 | `stage=state`、`stage=pin` | 前者记录各类常驻状态的锁页分配，后者记录新池的 `limit_mib` 上限和 `used_mib` 实际占用。 |
@@ -245,7 +291,7 @@ Select-String -Path .\omen-v11.log -Pattern 'stage=pin|stage=weights|QSA pinned 
 
 ### 1M 容量下的 QSA 索引
 
-用 `Select-String -Path .\omen-v11.log -Pattern 'QSA index:'` 查看当前模型。按单路、10 个索引层、索引键宽 128 估算，`-ctk q4_0` 配合 `LLAMA_QSA_INDEX_TYPE=same` 时，索引张量和固定数组合计约 **1,492 MiB**。分级模式将它们放在主存，L3 软上限和磁盘下沉策略只管理完整 K/V 页。先看日志中的 `layers`、`head_size`、`type` 和 `cells`，再套用表中的数字。
+用 `Select-String -Path .\omen-v12.log -Pattern 'QSA index:'` 查看当前模型。按单路、10 个索引层、索引键宽 128 估算，`-ctk q4_0` 配合 `LLAMA_QSA_INDEX_TYPE=same` 时，索引张量和固定数组合计约 **1,492 MiB**。分级模式将它们放在主存，L3 软上限和磁盘下沉策略只管理完整 K/V 页。先看日志中的 `layers`、`head_size`、`type` 和 `cells`，再套用表中的数字。
 
 | 索引类型 | 单层每位置字节 | 40,000 个位置对应的行容量 | 1,048,576 个位置的张量 | 加固定数组后 |
 | --- | ---: | ---: | ---: | ---: |
@@ -308,6 +354,7 @@ cmake "-DMODEL=$model" "-DLORA=$lora" `
 
 | 配置 | 观察目标 |
 | --- | --- |
+| `tier_v12`、`tier_v12_40k` | 分别对应 `tier_v11`、`tier_v11_40k` 的热行设置，启用可配置的 CUDA 优先放置。 |
 | `tier_v11_legacy` | 关闭磁盘层，使用 V10 的预留容量上界和 32 段限制。锁页和 CPU 专家开关与其他 V11 档保持一致。 |
 | `tier_v11` | 关闭磁盘层，测试新上界和分段限制，默认 16,640 个热槽。大批量长历史可能产生大量零散上传。 |
 | `tier_v11_pack` | 在 `tier_v11` 基础上打开打包，检查 `pack=1` 和 `scatters`。 |

@@ -4,6 +4,23 @@ This source package targets Windows x64, AVX2, 32 GiB of RAM and a 4 GiB GTX 105
 
 The [optimization history in Chinese](optimization-history.zh-CN.md) traces the original requirements, implementation changes and test results back to the imported llama.cpp snapshot.
 
+## V12 - CUDA placement for Qwen4Exp
+
+Use `-ngl 99 -ot ".ffn_.*_exps.=CPU" --moe-cache-fit -fit on --fit-target 1024`. On a single CUDA GPU with the memory budget enabled, `LLAMA_QWEN4_CUDA_PRIORITY=1` is the default. The fitter first tries all shared experts, routers, QSA projections including the indexer, and GDN weights. It reduces the ordinary layer count within the requested maximum. If necessary, it retains the shared experts and routers and tests a shorter suffix of attention/GDN blocks. If that also fails, it returns to ordinary layer fitting. Set the switch to `0` to compare the previous policy. Explicit tensor overrides take precedence. Zero GPU layers, multiple devices, tensor parallelism, separate draft models and the extra MTP block do not receive the target's priority plan.
+
+With KV offload enabled, GDN state and QSA hot slots follow the output projection. HC, PLE and the output head keep their existing weight placement. Single-stream hot mode keeps the history and index on the host side. Check the actual `gpu_layers` in `MoE shared`, `Qwen4 router`, `Qwen4 QSA` and `Qwen4 GDN` after loading. Their expected counts for full placement are 40, 40, 10 and 30. `stage=placement` describes the plan before operator compatibility and manual overrides are accounted for in those counts. `Qwen4 priority weights` reports tensor bytes already included in the model buffers. Check `QSA sample` separately for scheduled nodes.
+
+The OMEN 4 log suggests about 1,537 MiB of priority weights, including 128 MiB shared, 80 MiB router, 301 MiB QSA and 1,028 MiB GDN. At the old 27-layer setting this adds about 579 MiB of weights and 53 MiB of state with 16,640 hot slots. Keeping the previous workspace and reserve would exceed the fit budget by about 610 MiB. Use the [Windows guide](README.zh-CN.md) to check the actual GGUF before loading. With `llama-fit-params --fit-print on --moe-cache-fit`, lines prefixed `estimate` describe the proposed buffers. Rebuild the binaries and libraries together.
+
+```powershell
+cmake "-DMODEL=$model" "-DLORA=$lora" "-DPROFILES=tier_v11;tier_v12" `
+  -DCTX=250112 -DDEPTH=40000 -DGENERATE=128 -DTHREADS=4 -DLAYERS=99 `
+  -DBATCH=2048 -DUBATCH=512 -DKV_HOT_ROWS=16640 -DGPU_PINNED_MIB=16384 `
+  -DQWEN4_CUDA_PRIORITY=ON -DFIT_TARGET_MIB=1024 -P omen4/compare.cmake
+```
+
+Use `"-DPROFILES=tier_v11_40k;tier_v12_40k"` for 40,960 hot rows. The earlier profiles disable CUDA priority for comparison. `cache.csv` records the requested switch, fit target, placement plan and per-group GPU counts and sizes. `check.cmake` keeps fixed layer counts with fitting off. Test results in the [history](optimization-history.zh-CN.md) use synthetic weights and an emulated device. Windows CUDA throughput still needs measurement.
+
 ## V11 - Large prompt batches on a small GPU
 
 With QSA hot rows and splitting enabled, `LLAMA_QSA_ACTIVE_BOUND=1` caps the number of distinct row IDs by the padded physical KV range. If that range fits, a prompt can share hot slots across query groups. Otherwise `LLAMA_QSA_MAX_CHUNKS` allows 1 to 64 attention chunks per layer, default 64. A larger plan uses CPU attention. On mixed devices `host_list_slots` reports the CPU maximum separately. `list_slots` and `max_chunk_queries` refer to GPU row attention when available.
@@ -30,7 +47,7 @@ The [CPU device simulation](qsa-v11.csv) used an Apple M4, synthetic Qwen4Exp we
 
 ## Routed experts and CUDA host memory
 
-Use the current master branch for V11. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
+Use the current master branch for V12. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
 
 Qwen4Exp uses the original routed expert weights. It creates no hot expert replicas, performs no cache warmup and borrows no compute buffers for expert storage. Legacy cache size and CPU share arguments are ignored. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
 
@@ -47,7 +64,7 @@ Qwen4Exp defaults to `LLAMA_MEMORY_BUDGET=1`. The manager budgets physical RAM a
 
 When the new cap is unset, `LLAMA_MOE_PIN_MAX_MIB=18432` limits automatic direct loading, mapped expert registration and direct I/O weight pinning with retries enabled. Available RAM, future compute buffers measured during fitting, K/V working sets, existing registrations and backend limits can reduce the eligible amount. On Windows, the mapped registration cap is divided among the backend's participating devices. Zero disables both automatic paths. Explicit `-lm dio` and `-lm none` still request host buffers. Set `LLAMA_MEMORY_BUDGET=0` to restore the previous policy.
 
-Check `Memory budget` logs for fitting, registration and loaded buffer sizes. Mapped buffers and paged history describe address ranges. Check `QSA tier total` for resident K/V. The `MoE shared` line separates shared expert weights from routed expert pin statistics. `-ot ".ffn_.*_exps.=CPU"` leaves `_shexp` weights with their layers. A positive `layers` equal to `gpu_layers` confirms discrete device buffers for all shared layers. Host buffers include CUDA_Host. These are storage locations, independent of individual kernel placement.
+Check `Memory budget` logs for fitting, registration and loaded buffer sizes. Mapped buffers and paged history describe address ranges. Check `QSA tier total` for resident K/V. The `MoE shared` line separates shared expert weights from routed expert pin statistics. `-ot ".ffn_.*_exps.=CPU"` matches only the routed expert banks. Shared weights follow CUDA priority when active and ordinary layer placement otherwise. A positive `layers` equal to `gpu_layers` confirms discrete device buffers for all shared layers. Host buffers include CUDA_Host. These are storage locations, independent of individual kernel placement.
 
 Use `"-DPROFILES=tier_v10_legacy_budget;tier_v10"` with the comparison command below. `cache.csv` reports the first GPU and the aggregate shared expert counts. The log lists every GPU. The previous [19 simulated fit cases](budget-fit.csv) exercise separate pressure and limits on a 40-layer synthetic fixture. Cache allocation columns are historical. No full-size host weights were allocated.
 

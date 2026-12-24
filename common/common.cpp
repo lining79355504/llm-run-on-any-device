@@ -1445,6 +1445,11 @@ void common_moe_cache_fit(common_params & params) {
     }
     const int64_t host_before = host_weights(m);
 
+    const bool fit_cuda = !cache_supported && params.fit_params && m.mem.back().budget.enabled &&
+            params.n_gpu_layers != 0 && m.devs.size() == 1 &&
+            ggml_backend_dev_type(m.devs.front()) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(m.devs.front())), "CUDA") == 0;
+    const int trunk = fit_cuda ? (int) m.mem.back().budget.qwen4_cuda_trunk : 0;
     std::string line_placement = "kept as given";
     if (!placement_user) {
         bool fits = true;
@@ -1456,53 +1461,56 @@ void common_moe_cache_fit(common_params & params) {
             used_sum += used(m.mem[i]);
         }
         if (fits && size_user == 0) {
-            LOG_INF("%s: the model fits in the device memory (%" PRId64 " of %" PRId64 " MiB free), no experts are kept in the CPU and the MoE cache is not used\n",
-                __func__, used_sum/MiB, free_sum/MiB);
-            return;
+            if (!trunk) {
+                LOG_INF("%s: the model fits in the device memory (%" PRId64 " of %" PRId64 " MiB free), no experts are kept in the CPU and the MoE cache is not used\n",
+                    __func__, used_sum/MiB, free_sum/MiB);
+                return;
+            }
+        } else {
+            // all the experts in the CPU, as -cmoe
+            if (tbo.size() < llama_max_tensor_buft_overrides()) {
+                tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+            }
+            tbo[0] = llm_ffn_exps_cpu_override();
+            params.moe_cache_size = 0;
+            const bool ok = measure(m);
+            params.moe_cache_size = size_user;
+            if (!ok || (cache_supported && room(m) <= 0 && size_user == 0)) {
+                restore();
+                LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
+                return;
+            }
+            line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
         }
-
-        // all the experts in the CPU, as -cmoe
-        if (tbo.size() < llama_max_tensor_buft_overrides()) {
-            tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
-        }
-        tbo[0] = llm_ffn_exps_cpu_override();
-        params.moe_cache_size = 0;
-        const bool ok = measure(m);
-        params.moe_cache_size = size_user;
-        if (!ok || (cache_supported && room(m) <= 0 && size_user == 0)) {
-            restore();
-            LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
-            return;
-        }
-        line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
     }
     // Regular --fit cannot change an explicit -ngl with tensor overrides. Measure the
     // remaining layers with the same overrides, KV capacity, draft and compute buffers.
-    if (!cache_supported && params.fit_params && m.mem.back().budget.enabled && params.n_gpu_layers != 0 &&
-            !fits(m) && m.devs.size() == 1 && ggml_backend_dev_type(m.devs.front()) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(m.devs.front())), "CUDA") == 0) {
+    if (fit_cuda && (trunk || !fits(m))) {
         const int requested_layers = params.n_gpu_layers;
         const int max_layers = requested_layers < 0 ? (int) m.layers : std::min(requested_layers, (int) m.layers);
-        int low = 0;
-        int high = max_layers - 1;
-        int best = -1;
-        while (low <= high) {
-            params.n_gpu_layers = low + (high - low)/2;
+        int best_ngl = requested_layers;
+        int best_priority = 0;
+        const bool found = llama_memory_budget::fit_cuda(max_layers, trunk, [&](int ngl, int priority) {
+            params.n_gpu_layers = ngl;
+            params.qwen4_cuda_layers = (int16_t) priority;
             measurement trial;
-            if (measure(trial) && (fits(trial) || params.n_gpu_layers == 0)) {
-                best = params.n_gpu_layers;
-                m = std::move(trial);
-                low = best + 1;
-            } else {
-                high = params.n_gpu_layers - 1;
+            if (!measure(trial) || (ngl && !fits(trial))) {
+                return false;
             }
-        }
-        params.n_gpu_layers = best >= 0 ? best : requested_layers;
-        if (best < 0) {
+            best_ngl = ngl;
+            best_priority = priority;
+            m = std::move(trial);
+            return true;
+        });
+        params.n_gpu_layers = best_ngl;
+        params.qwen4_cuda_layers = (int16_t) best_priority;
+        if (!found) {
             LOG_WRN("Memory budget: could not measure a CUDA fallback, keeping -ngl %d\n", requested_layers);
         } else {
-            LOG_INF("Memory budget: pool=VRAM stage=placement requested_ngl=%d effective_ngl=%d host_weights_mib=%.1f\n",
-                    requested_layers, best, host_weights(m)/double(MiB));
+            LOG_INF("Memory budget: pool=VRAM stage=placement requested_ngl=%d effective_ngl=%d host_weights_mib=%.1f priority=%s trunk_target=%d trunk_total=%d\n",
+                    requested_layers, best_ngl, host_weights(m)/double(MiB),
+                    !trunk ? "off" : !best_priority ? "fallback" : best_priority == trunk ? "full" : "partial",
+                    std::max(0, best_priority), trunk);
         }
     }
     const int64_t host_model   = host_weights(m);
@@ -2287,6 +2295,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     }
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
+    mparams.qwen4_cuda_layers = params.qwen4_cuda_layers;
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;

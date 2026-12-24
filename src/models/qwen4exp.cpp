@@ -122,6 +122,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         hparams.budget.enabled = manage != 0;
         if (manage) {
             auto & budget = hparams.budget;
+            const uint32_t priority = qwen4exp_retrieval_param("LLAMA_QWEN4_CUDA_PRIORITY", 1);
+            if (priority > 1) {
+                throw std::invalid_argument("LLAMA_QWEN4_CUDA_PRIORITY must be 0 or 1");
+            }
+            budget.qwen4_cuda_trunk = priority ? hparams.n_layer() : 0;
             const uint32_t retry = qwen4exp_retrieval_param("LLAMA_GPU_PIN_RETRY", 1);
             if (retry > 1) {
                 throw std::invalid_argument("LLAMA_GPU_PIN_RETRY must be 0 or 1");

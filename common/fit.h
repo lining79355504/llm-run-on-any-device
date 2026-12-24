@@ -46,7 +46,8 @@ common_params_fit_status common_fit_params(
 void common_fit_print(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
-               llama_context_params * cparams);
+               llama_context_params * cparams,
+                     ggml_log_level   log_level = GGML_LOG_LEVEL_ERROR);
 
 void common_memory_breakdown_print(const llama_context * ctx);
 

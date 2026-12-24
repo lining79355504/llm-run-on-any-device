@@ -408,7 +408,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         std::map<ggml_backend_dev_t, size_t> row_bytes;
         for (uint32_t il : get_mem_attn()->get_layer_ids()) {
             if (hp.dsv4_compress_ratios[il]) {
-                row_bytes[model.dev_layer(il)] += ggml_row_size(type_k, hp.n_embd_k_gqa(il)) + ggml_row_size(type_v, hp.n_embd_v_gqa(il));
+                row_bytes[model.dev_attn(il)] += ggml_row_size(type_k, hp.n_embd_k_gqa(il)) + ggml_row_size(type_v, hp.n_embd_v_gqa(il));
             }
         }
         for (auto & [dev, bytes] : row_bytes) {
@@ -447,7 +447,7 @@ void llama_memory_hybrid_idx::update_pinned(size_t budget) {
         pinned_bytes = 0;
     } else if (!pinned_bytes && !hot.empty() && !pinned_unavailable) {
         // Use one host buffer type. Only that device's layers use it.
-        auto * dev = hot_model->dev_layer(hot.begin()->first);
+        auto * dev = hot_model->dev_attn(hot.begin()->first);
         auto * buft = ggml_backend_dev_host_buffer_type(dev);
         auto * reg = ggml_backend_dev_backend_reg(dev);
         const char * disabled = std::getenv("GGML_CUDA_NO_PINNED");
@@ -479,7 +479,7 @@ void llama_memory_hybrid_idx::update_pinned(size_t budget) {
         }
         const size_t per_layer = (budget - pinned_bytes)/hot.size();
         for (auto & [il, layer] : hot) {
-            if (hot_model->dev_layer(il) != dev) {
+            if (hot_model->dev_attn(il) != dev) {
                 continue;
             }
             const size_t row = layer->k->nb[2] + layer->v->nb[2];
@@ -615,7 +615,7 @@ void llama_memory_hybrid_idx::allocate_hot(const llama_model & model, uint32_t c
     try {
         std::map<ggml_backend_dev_t, ggml_tensor *> scratch;
         for (uint32_t il : get_mem_attn()->get_layer_ids()) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = model.dev_attn(il);
             if (!hp.dsv4_compress_ratios[il] || (model.n_gpu_layers() && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
                 continue;
             }
@@ -1516,7 +1516,7 @@ ggml_backend_t llama_memory_hybrid_idx_context::prepare_qsa(const llm_graph_cont
     cache.backend = nullptr;
     for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
         auto * backend = ggml_backend_sched_get_backend(g.sched, i);
-        if (ggml_backend_get_device(backend) == g.model.dev_layer(il)) {
+        if (ggml_backend_get_device(backend) == g.model.dev_attn(il)) {
             cache.backend = backend;
             break;
         }

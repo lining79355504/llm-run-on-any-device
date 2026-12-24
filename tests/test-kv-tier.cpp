@@ -46,6 +46,36 @@ static double metric(const char * key) {
     return std::strtod(snapshot.c_str() + i + std::strlen(key), nullptr);
 }
 
+static void test_cuda_placement() {
+    // Synthetic costs include the output head, shared experts, router and the union of both layer ranges.
+    auto check = [](int limit, int max_ngl, int trunk, int expected_ngl, int expected_priority) {
+        int chosen_ngl = -1, chosen_priority = 0;
+        const bool found = llama_memory_budget::fit_cuda(max_ngl, trunk, [&](int ngl, int priority) {
+            GGML_ASSERT(ngl >= 0 && ngl <= max_ngl && priority <= trunk && (ngl || !priority));
+            const int layers = std::max(ngl - 1, 0);
+            const int cost = (ngl ? 50 : 0) + (priority ? 40 : layers) + 10*std::max(layers, priority) + layers;
+            if (cost > limit) {
+                return false;
+            }
+            chosen_ngl = ngl;
+            chosen_priority = priority;
+            return true;
+        });
+        GGML_ASSERT(found && chosen_ngl == expected_ngl && chosen_priority == expected_priority);
+    };
+    check(530, 41, 40, 41, 40);
+    check(515, 41, 40, 26, 40);
+    check(515,  5, 40,  5, 40);
+    check(490,  1, 40,  1, 40);
+    check(388, 41, 40,  9, 29);
+    check( 90, 41, 40,  1, -1);
+    check( 86, 41, 40,  4,  0);
+    check( 49, 41, 40,  0,  0);
+    check(515,  0, 40,  0,  0);
+    check(515, 41,  0, 39,  0);
+    GGML_ASSERT(!llama_memory_budget::fit_cuda(41, 40, [](int, int) { return false; }));
+}
+
 static void test_memory_budget() {
     llama_hparams hp = {};
     auto & b = hp.budget;
@@ -292,6 +322,7 @@ static void test_io(uint32_t batch_kib, bool mapped) {
 }
 
 int main() {
+    test_cuda_placement();
     test_memory_budget();
     test_pin_budget();
     test_pin_chunks(8192, false);

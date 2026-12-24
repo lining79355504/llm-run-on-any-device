@@ -26,6 +26,11 @@ int llama_fit_params(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    const bool print_placement = params.fit_params_print && params.moe_cache_fit;
+    if (print_placement) {
+        common_moe_cache_fit(params);
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -70,7 +75,8 @@ int llama_fit_params(int argc, char ** argv) {
         LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
         common_log_flush(common_log_main());
 
-        common_fit_print(params.model.get_paths(), &mparams, &cparams);
+        common_fit_print(params.model.get_paths(), &mparams, &cparams,
+                print_placement ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_ERROR);
     }
 
     return 0;

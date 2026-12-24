@@ -19,6 +19,7 @@ struct llama_memory_budget {
     uint32_t moe_pin_max_mib = 18432;
     bool gpu_pin_explicit = false;
     bool gpu_pin_retry = false;
+    uint32_t qwen4_cuda_trunk = 0;
     size_t pending_compute = 0;
 
     static size_t bytes(uint64_t size_mib) {
@@ -51,6 +52,51 @@ struct llama_memory_budget {
 
     static int64_t device_room(int64_t free, int64_t used, int64_t margin, int64_t shared, int64_t draft) {
         return free - used - margin - device_guard - shared - draft;
+    }
+
+    // Each successful probe saves the whole measured placement. Keep ngl=0 for CPU-only fallback.
+    template<class Probe>
+    static bool fit_cuda(int max_ngl, int trunk, Probe probe) {
+        if (max_ngl <= 0) {
+            return probe(0, 0);
+        }
+        int priority = 0;
+        if (trunk > 0) {
+            if (probe(max_ngl, trunk)) {
+                return true;
+            }
+            if (max_ngl > 1 && probe(1, trunk)) {
+                priority = trunk;
+            } else {
+                // First keep all shared experts and routers, then add attention from the last block.
+                int low = 0, high = trunk - 1;
+                while (low <= high) {
+                    const int mid = low + (high - low)/2;
+                    const int candidate = mid == 0 ? -1 : mid;
+                    if (probe(1, candidate)) {
+                        priority = candidate;
+                        low = mid + 1;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+            }
+        }
+
+        // Fill the remaining space with ordinary layers, including the output layer in ngl.
+        int low = priority ? 2 : 1;
+        int high = priority == trunk && trunk > 0 ? max_ngl - 1 : max_ngl;
+        bool found = priority != 0;
+        while (low <= high) {
+            const int mid = low + (high - low)/2;
+            if (probe(mid, priority)) {
+                found = true;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+        return found || probe(0, 0);
     }
 
     struct host_plan {

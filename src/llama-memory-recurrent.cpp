@@ -91,7 +91,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(i);
+            auto * dev = model.dev_attn(i);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -147,7 +147,12 @@ llama_memory_recurrent::llama_memory_recurrent(
             const int64_t n_win_p  = (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
             const int64_t n_embd_p = this->rs_replay ? hparams.ple_conv_state()/n_win_p*(n_win_p + n_pend) : hparams.ple_conv_state();
 
-            ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, n_embd_p, n_rows);
+            // PLE history follows its convolution weights even when GDN moves to another device.
+            auto * ctx_ple = offload ? ctx_for_buft(ggml_backend_dev_buffer_type(model.dev_layer(i))) : ctx;
+            if (!ctx_ple) {
+                throw std::runtime_error("failed to create ggml context for PLE history");
+            }
+            ggml_tensor * p = ggml_new_tensor_2d(ctx_ple, type_r, n_embd_p, n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
             p_l[i] = p;
         }

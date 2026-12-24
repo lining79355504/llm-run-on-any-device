@@ -3051,58 +3051,11 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
-// Shared experts follow ordinary layer placement. Count their buffers separately from the routed cache.
-static void log_shared_experts(const llama_model & model) {
-    size_t layers = 0, gpu_layers = 0, host_layers = 0, mixed_layers = 0, other_layers = 0;
-    size_t gpu_bytes = 0, host_bytes = 0, other_bytes = 0;
-    std::unordered_set<const void *> counted;
-    for (const auto & layer : model.layers) {
-        bool gpu = false, host = false, other = false;
-        for (const auto * t : { layer.ffn_gate_inp_shexp, layer.ffn_gate_shexp, layer.ffn_up_shexp, layer.ffn_down_shexp }) {
-            if (!t) {
-                continue;
-            }
-            if (!t->buffer || !t->data) {
-                other = true;
-                continue;
-            }
-            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-            const size_t bytes = counted.insert(t->data).second ? ggml_nbytes(t) : 0;
-            if (ggml_backend_buffer_is_host(t->buffer) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
-                host = true;
-                host_bytes += bytes;
-            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                gpu = true;
-                gpu_bytes += bytes;
-            } else {
-                other = true;
-                other_bytes += bytes;
-            }
-        }
-        if (!gpu && !host && !other) {
-            continue;
-        }
-        ++layers;
-        if (int(gpu) + int(host) + int(other) > 1) {
-            ++mixed_layers;
-        } else if (gpu) {
-            ++gpu_layers;
-        } else if (host) {
-            ++host_layers;
-        } else {
-            ++other_layers;
-        }
-    }
-    LLAMA_LOG_INFO("MoE shared: layers=%zu gpu_layers=%zu host_layers=%zu mixed_layers=%zu other_layers=%zu gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
-            layers, gpu_layers, host_layers, mixed_layers, other_layers, gpu_bytes/1048576.0, host_bytes/1048576.0, other_bytes/1048576.0);
-}
-
 struct llama_moe_host::impl {
     moe_cache_pins registrations;
 };
 
 llama_moe_host::llama_moe_host(const llama_model & model, size_t paged_bytes) {
-    log_shared_experts(model);
     const auto mappings = model.get_mappings();
     const auto & budget = model.hparams.budget;
     std::vector<const ggml_tensor *> weights;

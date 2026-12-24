@@ -366,6 +366,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        int16_t qwen4_cuda_layers; // 0: ordinary placement, -1: shared experts and router, positive: also prefer this many trailing trunk attention/GDN layers
     };
 
     struct llama_sampler_seq_config {

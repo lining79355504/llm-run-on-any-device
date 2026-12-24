@@ -1474,6 +1474,102 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+enum class qwen4_group { none, shared, router, qsa, gdn };
+
+static qwen4_group qwen4_weight_group(llm_tensor tensor, bool recurrent) {
+    switch (tensor) {
+        case LLM_TENSOR_FFN_GATE_INP_SHEXP:
+        case LLM_TENSOR_FFN_GATE_SHEXP:
+        case LLM_TENSOR_FFN_UP_SHEXP:
+        case LLM_TENSOR_FFN_DOWN_SHEXP:
+            return qwen4_group::shared;
+        case LLM_TENSOR_FFN_GATE_INP:
+            return qwen4_group::router;
+        case LLM_TENSOR_ATTN_Q:
+        case LLM_TENSOR_ATTN_K:
+        case LLM_TENSOR_ATTN_V:
+        case LLM_TENSOR_ATTN_QKV:
+        case LLM_TENSOR_ATTN_OUT:
+        case LLM_TENSOR_ATTN_Q_NORM:
+        case LLM_TENSOR_ATTN_K_NORM:
+        case LLM_TENSOR_INDEXER_Q_PROJ:
+        case LLM_TENSOR_INDEXER_K_PROJ:
+        case LLM_TENSOR_INDEXER_Q_NORM:
+        case LLM_TENSOR_INDEXER_K_NORM:
+        case LLM_TENSOR_ATTN_QKV_GATE:
+        case LLM_TENSOR_ATTN_GATE:
+        case LLM_TENSOR_SSM_CONV1D:
+        case LLM_TENSOR_SSM_DT:
+        case LLM_TENSOR_SSM_A_NOSCAN:
+        case LLM_TENSOR_SSM_BETA_ALPHA_CAT:
+        case LLM_TENSOR_SSM_BETA:
+        case LLM_TENSOR_SSM_ALPHA:
+        case LLM_TENSOR_SSM_NORM:
+        case LLM_TENSOR_SSM_OUT:
+            return recurrent ? qwen4_group::gdn : qwen4_group::qsa;
+        default:
+            return qwen4_group::none;
+    }
+}
+
+struct qwen4_weight {
+    qwen4_group group;
+    int layer;
+    const ggml_tensor * tensor;
+};
+
+static void log_qwen4_weights(const std::vector<qwen4_weight> & weights, bool estimate) {
+    const char * prefix = estimate ? "estimate " : "";
+    std::unordered_set<const void *> counted;
+    size_t total_gpu = 0, total_host = 0, total_other = 0;
+    auto report = [&](qwen4_group group, const char * name) {
+        enum { gpu = 1, host = 2, other = 4 };
+        std::map<int, int> layers;
+        size_t gpu_bytes = 0, host_bytes = 0, other_bytes = 0;
+        for (const auto & w : weights) {
+            if (w.group != group) {
+                continue;
+            }
+            const auto * t = w.tensor;
+            if (!t->buffer || (!estimate && !t->data)) {
+                layers[w.layer] |= other;
+                continue;
+            }
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            const void * key = estimate ? (const void *) t : t->data;
+            const size_t bytes = counted.insert(key).second ? ggml_nbytes(t) : 0;
+            if (ggml_backend_buffer_is_host(t->buffer) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                layers[w.layer] |= host;
+                host_bytes += bytes;
+            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                layers[w.layer] |= gpu;
+                gpu_bytes += bytes;
+            } else {
+                layers[w.layer] |= other;
+                other_bytes += bytes;
+            }
+        }
+        size_t gpu_layers = 0, host_layers = 0, other_layers = 0;
+        for (const auto & item : layers) {
+            gpu_layers += item.second == gpu;
+            host_layers += item.second == host;
+            other_layers += item.second == other;
+        }
+        const size_t mixed_layers = layers.size() - gpu_layers - host_layers - other_layers;
+        LLAMA_LOG_INFO("%s%s: layers=%zu gpu_layers=%zu host_layers=%zu mixed_layers=%zu other_layers=%zu gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
+                prefix, name, layers.size(), gpu_layers, host_layers, mixed_layers, other_layers, gpu_bytes/1048576.0, host_bytes/1048576.0, other_bytes/1048576.0);
+        total_gpu += gpu_bytes;
+        total_host += host_bytes;
+        total_other += other_bytes;
+    };
+    report(qwen4_group::shared, "MoE shared");
+    report(qwen4_group::router, "Qwen4 router");
+    report(qwen4_group::qsa, "Qwen4 QSA");
+    report(qwen4_group::gdn, "Qwen4 GDN");
+    LLAMA_LOG_INFO("%sQwen4 priority weights: total_mib=%.3f gpu_mib=%.3f host_mib=%.3f other_mib=%.3f\n",
+            prefix, (total_gpu + total_host + total_other)/1048576.0, total_gpu/1048576.0, total_host/1048576.0, total_other/1048576.0);
+}
+
 struct llama_model::impl {
     impl() = default;
     ~impl() = default;
@@ -1511,6 +1607,8 @@ struct llama_model::impl {
     layer_dev dev_input = {};
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
+    std::vector<qwen4_weight> qwen4_weights;
+    const buft_list_t * qwen4_cuda = nullptr;
 
     bool has_tensor_overrides;
 
@@ -1999,6 +2097,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.budget.qwen4_cuda_trunk && params.qwen4_cuda_layers &&
+            n_gpu_layers > 0 && devices.size() == 1 && split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+        auto * dev = devices.front().dev;
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            pimpl->qwen4_cuda = &pimpl->gpu_buft_list.at(dev);
+        }
+    }
+
     // calculate the split points
     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
     std::vector<float> splits(n_devices());
@@ -2259,6 +2366,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        if (!pimpl->qwen4_weights.empty()) {
+            log_qwen4_weights(pimpl->qwen4_weights, true);
+        }
         return true;
     }
 
@@ -2286,6 +2396,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    if (!pimpl->qwen4_weights.empty()) {
+        log_qwen4_weights(pimpl->qwen4_weights, false);
+        pimpl->qwen4_weights.clear();
     }
 
     load_tensors_hadamard();
@@ -2639,9 +2754,22 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    qwen4_group group = qwen4_group::none;
+    if (arch == LLM_ARCH_QWEN4EXP && tn.bid >= 0 && tn.bid < (int) hparams.n_layer()) {
+        group = qwen4_weight_group(tn.tensor, hparams.is_recr(tn.bid));
+        // The loader still checks explicit tensor overrides before trying this list.
+        if (pimpl->qwen4_cuda && group != qwen4_group::none &&
+                (group == qwen4_group::shared || group == qwen4_group::router ||
+                 tn.bid >= (int) hparams.n_layer() - params.qwen4_cuda_layers)) {
+            buft_list_layer = pimpl->qwen4_cuda;
+        }
+    }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
+    if (t && group != qwen4_group::none) {
+        pimpl->qwen4_weights.push_back({ group, tn.bid, t });
+    }
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -2685,6 +2813,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 throw std::runtime_error(format("input scale tensor %s must be scalar or have one value per expert", s->name));
             }
             (*map)[t] = s;
+            if (group != qwen4_group::none) {
+                pimpl->qwen4_weights.push_back({ group, tn.bid, s });
+            }
         }
     }
 
@@ -3044,6 +3175,23 @@ void llama_model::print_info() const {
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
+}
+
+bool llama_model::qwen4_cuda_priority() const {
+    return pimpl->qwen4_cuda != nullptr;
+}
+
+ggml_backend_dev_t llama_model::dev_attn(int il) const {
+    // Hot rows and recurrent state follow the actual output projection, including -ot and host fallback.
+    if (pimpl->qwen4_cuda && il >= (int) hparams.n_layer() - params.qwen4_cuda_layers && il < (int) hparams.n_layer()) {
+        const auto & layer = layers.at(il);
+        const auto * proj = hparams.is_recr(il) ? layer.ssm_out : layer.wo;
+        if (proj && proj->buffer) {
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(proj->buffer));
+            return dev && !ggml_backend_buffer_is_host(proj->buffer) ? dev : pimpl->dev_input.dev;
+        }
+    }
+    return dev_layer(il);
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3406,6 +3554,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.qwen4_cuda_layers           =*/ 0,
     };
 
     return result;
