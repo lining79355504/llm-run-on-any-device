@@ -95,12 +95,14 @@ $result.timings
 
 ### V13 找出每层的热门路由专家
 
-先按第 1 节重新编译。统计默认关闭。沿用第 2 节的模型路径、环境和启动参数时，只需在启动前设置以下三个变量，并把命令末尾的 `2>&1 | Tee-Object ...` 换成 `--log-file .\omen-v13.log --log-colors off`。下面的完整示例使用 `-b 2048 -ub 512` 复现实机的大批次条件，显存紧张时可沿用自己的批次大小。
+先按第 1 节重新编译。统计和 H2D 流式默认关闭。沿用第 2 节的模型路径、环境和启动参数时，只需在启动前设置下面的变量，并把命令末尾的 `2>&1 | Tee-Object ...` 换成 `--log-file .\omen-v13.log --log-colors off`。下面的完整示例使用 `-b 2048 -ub 512` 复现实机的大批次条件，显存紧张时可沿用自己的批次大小。
 
 ```powershell
 $env:LLAMA_MOE_STATS_EVERY = '4096'
 $env:LLAMA_MOE_STATS_TOP = '16'
 $env:LLAMA_MOE_STATS_FULL = '1'
+$env:LLAMA_MOE_H2D_STREAM = '0'
+$env:LLAMA_MOE_H2D_BUFFER_MIB = '256'
 
 & $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
   -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
@@ -151,6 +153,27 @@ cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v12_40k `
 ```
 
 启用统计会增加图节点、ID 回读、微批间同步和日志开销。**测吞吐前设置 `$env:LLAMA_MOE_STATS_EVERY = '0'` 并重启**，脚本则使用 `-DMOE_STATS_EVERY=0`。统计不改变专家选择，不创建专家权重副本。
+
+### H2D 流式专家缓冲
+
+要让 GPU 计算锁页主存中的路由专家，将上面的 `LLAMA_MOE_H2D_STREAM` 改为 `1`。它启用一个受 `LLAMA_MOE_H2D_BUFFER_MIB` 限制的 VRAM 槽位池。每层当前微批选中的 8 个专家从 CUDA Host 或已注册的锁页主存异步上传到槽位，再由 GPU 的 `MUL_MAT_ID` 计算。槽位在 GPU 层之间共享并按 LRU 回收，未命中时才产生新的 H2D 传输。计算阶段读取显存槽位，不直接从 Pin Memory 做 Zero-Copy 访问。
+
+```powershell
+$env:LLAMA_MOE_H2D_STREAM = '1'
+$env:LLAMA_MOE_H2D_BUFFER_MIB = '256'
+$env:LLAMA_MOE_STATS_EVERY = '0'
+$env:LLAMA_MOE_STATS_FULL = '0'
+
+& $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
+  -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
+  -t 4 -c $ctx -b 2048 -ub 512 -np 1 --host 127.0.0.1 --port 11435 `
+  --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 `
+  --log-file .\omen-h2d.log --log-colors off
+```
+
+`256` MiB 是整个 GPU 槽位池的上限，不是每层单独分配 256 MiB。当前模型每个专家约 1.73 MiB，16 MiB 已接近只容纳一层的 8 个专家，建议从 128 或 256 MiB 开始。显存仍需为普通层、KV、QSA 和工作区保留余量。设为 0 或小于 16 会拒绝配置。`--moe-cache-cpu-share` 在此模式下固定为 0，因此当前 GPU 层选中的 8 个专家都会尝试上传计算，CPU 只承担没有 GPU 放置的层。
+
+日志中会出现 `MoE H2D stream: enabled buffer=...` 和 `MoE cache total: mode=h2d_stream`。后者的 `hits` 是槽位命中，`misses` 是需要从锁页主存上传的专家选择，`uploaded_bytes` 是实际传输量。对照测试只改变开关并重启服务，检查 `QSA sample` 的 `MM_ID`、`MoE cache total` 和预填、解码耗时。该模式仍受 `-ngl` 和显存拟合影响，GPU 未放置的层不会上传到 GPU。
 
 ### V12 先看放置和显存，再测速度
 
@@ -277,6 +300,8 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 | `LLAMA_MOE_STATS_EVERY` | `MOE_STATS_EVERY` | 0 | 0 关闭。正数时记录每次路由，各阶段每新增至少 N 个 token 在微批结束后打印累计快照。阶段切换、服务端打印任务耗时和上下文释放时补报未打印的数据。 |
 | `LLAMA_MOE_STATS_TOP` | `MOE_STATS_TOP` | 8 | `MoE hot` 最多列出多少位活跃专家，范围 1 到 1024。只控制打印长度。 |
 | `LLAMA_MOE_STATS_FULL` | `MOE_STATS_FULL` | 0 | 1 额外输出每层全部 ID 的 `MoE counts`，供 `moe_stats.py` 分析。需同时启用 `EVERY`。 |
+| `LLAMA_MOE_H2D_STREAM` | `MOE_H2D_STREAM` | 0 | 1 启用 Qwen4Exp 的 H2D 专家槽位池。GPU 层把当前选中的路由专家从锁页主存上传到 VRAM 后计算。 |
+| `LLAMA_MOE_H2D_BUFFER_MIB` | `MOE_H2D_BUFFER_MIB` | 256 | 所有 GPU 层共享的 VRAM 专家槽位池，范围 16 到 4096 MiB。 |
 | `GGML_CPU_MOE_DECODE` | `CPU_MOE_DECODE` | 0 | 实验性 CPU 单 token 专家调度。至少 16 个专家、选中数不超过 16、输出行数至少 64 时共享 64 行任务队列。此进程内其他满足条件的模型也会使用。 |
 | `LLAMA_QSA_COMPACT_ROWS` | `COMPACT_ROWS` | 1 | 按查询组减少行列表的填充空间，保持检索预算。 |
 | `LLAMA_QSA_INDEX_TYPE` | `INDEX_TYPE` | same | 索引跟随 K 精度，也可指定 `q4_0`、`q8_0` 或 `f16`。精度会影响内存和选块结果。 |

@@ -75,6 +75,25 @@ common_time_meas::~common_time_meas() {
     }
 }
 
+static bool common_moe_h2d_stream_enabled() {
+    const char * value = std::getenv("LLAMA_MOE_H2D_STREAM");
+    return value != nullptr && std::strcmp(value, "0") != 0 && std::strcmp(value, "off") != 0;
+}
+
+static size_t common_moe_h2d_stream_size() {
+    constexpr size_t MiB = 1024*1024;
+    const char * value = std::getenv("LLAMA_MOE_H2D_BUFFER_MIB");
+    if (value == nullptr || *value == '\0') {
+        return 256*MiB;
+    }
+    char * end = nullptr;
+    const unsigned long long mib = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || mib < 16 || mib > 4096) {
+        throw std::invalid_argument("LLAMA_MOE_H2D_BUFFER_MIB must be an integer from 16 to 4096");
+    }
+    return (size_t) mib*MiB;
+}
+
 //
 // CPU utils
 //
@@ -1401,7 +1420,7 @@ void common_moe_cache_fit(common_params & params) {
     auto & tbo = params.tensor_buft_overrides;
     const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
 
-    // Measure placement first. Qwen4Exp can fit host weights but never caches routed experts.
+    // Measure placement first. Qwen4Exp normally uses its direct routed-expert path.
     measurement m;
     const size_t requested = params.moe_cache_size;
     params.moe_cache_size = 0;
@@ -1410,7 +1429,14 @@ void common_moe_cache_fit(common_params & params) {
     if (!measured) {
         return;
     }
-    const bool cache_supported = m.mem.back().moe_cache_supported;
+    const bool h2d_stream = common_moe_h2d_stream_enabled();
+    const bool cache_supported_model = m.mem.back().moe_cache_supported;
+    const bool cache_supported = cache_supported_model;
+    if (cache_supported_model && h2d_stream && requested == 0) {
+        params.moe_cache_size = common_moe_h2d_stream_size();
+        params.moe_cache_cpu_share = 0.0f;
+        LOG_INF("%s: H2D stream enabled, VRAM expert buffer=%zu MiB\n", __func__, params.moe_cache_size/(1024*1024));
+    }
     if (!cache_supported) {
         if (params.moe_cache_size || params.moe_cache_cpu_share) {
             LOG_WRN("Qwen4Exp uses routed experts directly. Ignoring --moe-cache-mib and --moe-cache-cpu-share.\n");
@@ -1445,7 +1471,7 @@ void common_moe_cache_fit(common_params & params) {
     }
     const int64_t host_before = host_weights(m);
 
-    const bool fit_cuda = !cache_supported && params.fit_params && m.mem.back().budget.enabled &&
+    const bool fit_cuda = (!cache_supported_model || h2d_stream) && params.fit_params && m.mem.back().budget.enabled &&
             params.n_gpu_layers != 0 && m.devs.size() == 1 &&
             ggml_backend_dev_type(m.devs.front()) == GGML_BACKEND_DEVICE_TYPE_GPU &&
             std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(m.devs.front())), "CUDA") == 0;
@@ -1877,9 +1903,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
-    if (!llama_model_supports_moe_cache(model)) {
+    if (!llama_model_supports_moe_cache(model) && !llama_model_supports_moe_h2d_stream(model)) {
         params.moe_cache_size = 0;
         params.moe_cache_cpu_share = 0.0f;
+    }
+    if (llama_model_supports_moe_h2d_stream(model)) {
+        if (params.moe_cache_size == 0) {
+            params.moe_cache_size = common_moe_h2d_stream_size();
+        }
+        params.moe_cache_cpu_share = 0.0f;
+        cparams.moe_cache_size = params.moe_cache_size;
+        cparams.moe_cache_cpu_share = 0.0f;
     }
     if (params.fit_params || params.moe_fit_host_compute || params.moe_pin_experts) {
         llama_model_set_memory_targets(model, params.fit_params_target, params.moe_fit_host_compute, params.moe_pin_experts);

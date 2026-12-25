@@ -154,6 +154,7 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 LLAMA_API size_t llama_get_memory_available();
 
 LLAMA_API bool llama_model_supports_moe_cache(const llama_model * model);
+LLAMA_API bool llama_model_supports_moe_h2d_stream(const llama_model * model);
 
 // Tag input rows before llama_process. The default infers the phase from the input batch size.
 enum llama_moe_phase : int8_t {

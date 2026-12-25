@@ -1570,7 +1570,7 @@ struct test {
         repack         = inst.repack;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
-        const bool cache_supported = llama_model_supports_moe_cache(lmodel);
+        const bool cache_supported = llama_model_supports_moe_cache(lmodel) || llama_model_supports_moe_h2d_stream(lmodel);
         moe_cache_mib       = cache_supported ? inst.moe_cache_mib : 0;
         moe_cache_cpu_share = cache_supported ? inst.moe_cache_cpu_share : 0.0f;
         n_prompt       = inst.n_prompt;

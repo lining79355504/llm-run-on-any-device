@@ -12,6 +12,8 @@ Rebuild the server and its libraries. Set these variables before starting Qwen4E
 $env:LLAMA_MOE_STATS_EVERY = '4096'
 $env:LLAMA_MOE_STATS_TOP = '16'
 $env:LLAMA_MOE_STATS_FULL = '1'
+$env:LLAMA_MOE_H2D_STREAM = '0'
+$env:LLAMA_MOE_H2D_BUFFER_MIB = '256'
 ```
 
 `MoE routes` identifies a cumulative snapshot by context, sequence number and phase. `MoE hot` ranks active IDs by count, breaking ties by ascending ID. Identify an expert by its zero-based layer and ID together. `rows` counts executed rows, which can be much smaller in the final layer. For routing to eight experts per row, expect `picks = rows * 8` and `invalid=0`. Each selected ID counts once. `top8`, `top16` and `top32` measure the fraction of picks covered by the most frequent experts. `n50`, `n80` and `n90` give the minimum number of experts needed to cover each percentage.
@@ -25,6 +27,23 @@ After the request finishes, run `python .\omen4\moe_stats.py .\omen-v13.log` wit
 - `windows.csv` differences consecutive snapshots within each phase. Compare `top8_pct` with `prev_top8_pct` to see whether the previous window's top eight keep their coverage. The first window has no prior sample. For 256 equally frequent experts, eight cover 3.125% of picks. Small samples can inflate the observed top share.
 
 For `compare.cmake` and `check.cmake`, add `-DMOE_STATS_EVERY=4096 -DMOE_STATS_TOP=16 -DMOE_STATS_FULL=ON` before `-P`. Script settings override the environment. Use synthetic input to check collection and real text to choose candidates. Capturing compact IDs adds graph nodes, readbacks, possible synchronization between microbatches and log traffic. Restore `LLAMA_MOE_STATS_EVERY=0` and restart before measuring throughput. Placement and the no-replica policy stay in effect.
+
+Set `LLAMA_MOE_H2D_STREAM=1` to calculate routed experts on the GPU from a small streamed VRAM bank. Each layer's selected experts are copied from CUDA Host or registered pinned memory with asynchronous host-to-device transfers. The `MUL_MAT_ID` operation reads the bank in VRAM. The bank is shared across GPU layers and uses LRU slots. A miss uploads the selected expert before its matmul. This mode is H2D staging and does not make the kernel read pinned memory with Zero-Copy. `LLAMA_MOE_H2D_BUFFER_MIB` limits the whole bank. Use 128 or 256 MiB first. A 16 MiB bank is close to the minimum for eight experts in one layer of this model. CPU share is forced to zero, so selected experts in GPU-resident layers are sent to the GPU. Layers left on the CPU by `-ngl` remain on the CPU.
+
+```powershell
+$env:LLAMA_MOE_H2D_STREAM = '1'
+$env:LLAMA_MOE_H2D_BUFFER_MIB = '256'
+$env:LLAMA_MOE_STATS_EVERY = '0'
+$env:LLAMA_MOE_STATS_FULL = '0'
+
+& $server -m $model --lora $lora -ctk q4_0 -ctv q4_0 -fa on `
+  -ngl 99 -ot '.ffn_.*_exps.=CPU' --moe-cache-fit -fit on --fit-target 1024 `
+  -t 4 -c $ctx -b 2048 -ub 512 -np 1 --host 127.0.0.1 --port 11435 `
+  --samplers 'top_k;top_p;min_p;temperature;dry;typ_p;xtc' -lv 4 `
+  --log-file .\omen-h2d.log --log-colors off
+```
+
+The log reports `MoE H2D stream: enabled buffer=...` and `MoE cache total: mode=h2d_stream`. `hits` are bank hits, `misses` are selected experts uploaded from host memory, and `uploaded_bytes` is the H2D volume. Compare equal restarts with the switch off and on. Check `QSA sample` `MM_ID`, the cache counters and prompt/decode timing. The available VRAM still has to cover normal layers, KV, QSA and workspace.
 
 Run `python -B omen4/test_moe_stats.py -v` for the analysis tests. Set `BIN_DIR` to a directory containing `llama-bench` and `test-llama-archs` to include the small CPU integration test.
 
@@ -406,6 +425,8 @@ Edit [settings.cmake](settings.cmake) or add overrides before `-P`. Command-line
 | MOE_STATS_EVERY | 0 | Zero disables counting. A positive value counts every selection and logs each phase after at least N more tokens, at microbatch boundaries. Pending counts also flush at phase changes, server task timings and context teardown. |
 | MOE_STATS_TOP | 8 | Number of active experts to print per layer, from 1 to 1024. Only affects the log ranking. |
 | MOE_STATS_FULL | OFF | Include all counts in expert ID order for `moe_stats.py` when counting is enabled. |
+| MOE_H2D_STREAM | OFF | Enable the Qwen4Exp H2D expert bank. The bank uploads selected routed experts from pinned host memory before GPU matmul. |
+| MOE_H2D_BUFFER_MIB | 256 | Total VRAM bank size shared by GPU layers, from 16 to 4096 MiB. |
 | CPU_MOE_DECODE | OFF | Schedule single-token expert row tiles in one CPU work queue. |
 | GPU_PIN_RETRY | ON | Retry CUDA host weight allocations with smaller groups of whole tensors. |
 | QSA_ACTIVE_BOUND | ON | Bound hot-row placement by the padded range of physical KV cells. OFF restores the reserved-context bound. |

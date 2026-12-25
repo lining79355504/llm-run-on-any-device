@@ -4059,6 +4059,17 @@ bool llama_model_supports_moe_cache(const llama_model * model) {
     return model->arch != LLM_ARCH_QWEN4EXP;
 }
 
+bool llama_model_supports_moe_h2d_stream(const llama_model * model) {
+    const char * value = std::getenv("LLAMA_MOE_H2D_STREAM");
+    if (model == nullptr || model->arch != LLM_ARCH_QWEN4EXP || value == nullptr ||
+            std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
+        return false;
+    }
+    return std::any_of(model->devices.begin(), model->devices.end(), [](const llama_device & device) {
+        return device.dev != nullptr && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device.dev)), "CUDA") == 0;
+    });
+}
+
 void llama_model_set_memory_targets(llama_model * model, const std::vector<size_t> & margins, size_t host_compute, bool pin_experts) {
     model->pin_host_experts = pin_experts;
     auto & budget = model->hparams.budget;

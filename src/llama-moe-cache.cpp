@@ -1165,6 +1165,7 @@ struct llama_moe_cache::impl {
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+    bool     h2d_stream = false;
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1261,6 +1262,7 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t paged_bytes) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        h2d_stream = llama_model_supports_moe_h2d_stream(&model);
         time_lookups = model.hparams.qsa_log_every != 0;
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -3148,9 +3150,9 @@ void llama_moe_cache::log_live_stats() const {
                 borrowed += d.borrow.n_bytes;
             }
         }
-        LLAMA_LOG_INFO("MoE cache total: hits=%zu misses=%zu hit=%.2f%% cpu_misses=%zu uploaded=%.2f MiB uploaded_bytes=%zu borrowed_bytes=%zu "
+        LLAMA_LOG_INFO("MoE cache total: mode=%s hits=%zu misses=%zu hit=%.2f%% cpu_misses=%zu uploaded=%.2f MiB uploaded_bytes=%zu borrowed_bytes=%zu "
                 "host_lookups=%zu ids_wait_ms=%.3f plan_ms=%.3f submit_ms=%.3f\n",
-                st.hits, st.misses, 100.0*st.hits/n, st.cpu, st.bytes/1048576.0, st.bytes, borrowed,
+                pimpl->h2d_stream ? "h2d_stream" : "cache", st.hits, st.misses, 100.0*st.hits/n, st.cpu, st.bytes/1048576.0, st.bytes, borrowed,
                 pimpl->host_lookups, pimpl->ids_wait_us/1000.0, pimpl->plan_us/1000.0, pimpl->submit_us/1000.0);
     } else {
         LLAMA_LOG_INFO("MoE cache total: no cached lookups yet\n");

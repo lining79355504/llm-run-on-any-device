@@ -85,7 +85,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
     ret.back().model_lazy = llama_model_lazy_size(model);
-    ret.back().moe_cache_supported = llama_model_supports_moe_cache(model);
+    ret.back().moe_cache_supported = llama_model_supports_moe_cache(model) || llama_model_supports_moe_h2d_stream(model);
     for (size_t i = 0; i < nd; i++) {
         ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
         ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));

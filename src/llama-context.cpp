@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -28,6 +29,20 @@
 //
 // llama_context
 //
+
+static size_t llama_moe_h2d_stream_size() {
+    constexpr size_t MiB = 1024*1024;
+    const char * value = std::getenv("LLAMA_MOE_H2D_BUFFER_MIB");
+    if (value == nullptr || *value == '\0') {
+        return 256*MiB;
+    }
+    char * end = nullptr;
+    const unsigned long long mib = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || mib < 16 || mib > 4096) {
+        throw std::invalid_argument("LLAMA_MOE_H2D_BUFFER_MIB must be an integer from 16 to 4096");
+    }
+    return (size_t) mib*MiB;
+}
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -220,6 +235,12 @@ llama_context::llama_context(
     t_load_us  = model.t_load_us;
 
     const auto & hparams = model.hparams;
+
+    const bool h2d_stream = llama_model_supports_moe_h2d_stream(&model);
+    if (h2d_stream && params.moe_cache_size == 0) {
+        params.moe_cache_size = llama_moe_h2d_stream_size();
+        params.moe_cache_cpu_share = 0.0f;
+    }
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
@@ -437,9 +458,12 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
-    const bool cache_supported = llama_model_supports_moe_cache(&model);
+    const bool cache_supported = llama_model_supports_moe_cache(&model) || h2d_stream;
     cparams.moe_cache_size      = cache_supported ? params.moe_cache_size : 0;
     cparams.moe_cache_cpu_share = cache_supported ? params.moe_cache_cpu_share : 0.0f;
+    if (h2d_stream) {
+        cparams.moe_cache_cpu_share = 0.0f;
+    }
     if (!cache_supported && !model.no_alloc() && (params.moe_cache_size || params.moe_cache_cpu_share)) {
         LLAMA_LOG_WARN("Qwen4Exp uses routed experts directly. Ignoring --moe-cache-mib and --moe-cache-cpu-share.\n");
     }
@@ -711,7 +735,7 @@ llama_context::llama_context(
             if (tier && !rows) {
                 throw std::runtime_error("LLAMA_KV_DISK_ENABLE requires flash attention with QSA row lists");
             }
-            const size_t mapped = moe_host->unpinned_mapped_bytes();
+            const size_t mapped = moe_host != nullptr ? moe_host->unpinned_mapped_bytes() : 0;
             if (tier) {
                 tier->set_moe(mapped);
             }
@@ -721,6 +745,10 @@ llama_context::llama_context(
                     rows ? "on" : "off", (int) hparams.qsa_compact_rows, hparams.qsa_log_every, cparams.moe_cache_size/1048576.0,
                     cparams.moe_cache_cpu_share, (int) hparams.qsa_hot_split, (int) hparams.qsa_hot_pack,
                     (int) hparams.qsa_active_bound, hparams.qsa_max_chunks, hparams.qsa_profile_every);
+            if (h2d_stream) {
+                LLAMA_LOG_INFO("MoE H2D stream: enabled buffer=%.1f MiB cpu_share=%.2f\n",
+                        cparams.moe_cache_size/1048576.0, cparams.moe_cache_cpu_share);
+            }
             if (!hparams.indexer_kpool) {
                 LLAMA_LOG_INFO("QSA inactive: no QSA pooling in this model\n");
             } else if (!tier) {
