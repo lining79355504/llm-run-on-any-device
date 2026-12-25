@@ -66,6 +66,7 @@ struct llama_ubatch {
     llama_seq_id *  seq_id_unq; // [n_seqs_unq]       | s   | seq_id
     int32_t      *  seq_idx;    // [LLAMA_MAX_SEQ]    | -   | seq_idx
     int8_t       *  output;     // [n_tokens]         | i   | -
+    int8_t         moe_phase;   // aggregate MoE phase for this ubatch
     int8_t       *  type;       // [n_tokens]         | i   | -     (mixed ubatch only, 0 - token, 1 - embd)
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
@@ -121,6 +122,8 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
 enum llama_moe_phase : int8_t;
+
+llama_moe_phase llama_ubatch_get_moe_phase(const llama_ubatch & ubatch);
 
 struct llama_batch_ext {
     const size_t n_tokens_max;     // max number of tokens that can be stored in the batch
@@ -282,6 +285,7 @@ private:
     std::vector<llama_seq_id>   seq_id_unq;
     std::vector<int32_t>        seq_idx;
     std::vector<int8_t>         output;
+    std::vector<int8_t>         moe_phase;
     std::vector<int32_t>        span;       // empty if no entry has one
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span

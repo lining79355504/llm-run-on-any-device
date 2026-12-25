@@ -2,7 +2,7 @@
 
 Performance testing tool for llama.cpp.
 
-For Qwen4Exp, `moe_cache_mib` and `moe_cache_cpu_share` report zero even when older command lines request an expert cache. The [OMEN 4 benchmark](../../omen4/README.md) uses a 40,000-token prefill by default.
+For Qwen4Exp H2D mode, `moe_cache_mib` and `moe_cache_cpu_share` report the prefill expert bank and CPU miss share. The [OMEN 4 benchmark](../../omen4/README.md) uses a 40,000-token prefill by default.
 
 ## Table of contents
 

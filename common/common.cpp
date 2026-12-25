@@ -1434,7 +1434,6 @@ void common_moe_cache_fit(common_params & params) {
     const bool cache_supported = cache_supported_model;
     if (cache_supported_model && h2d_stream && requested == 0) {
         params.moe_cache_size = common_moe_h2d_stream_size();
-        params.moe_cache_cpu_share = 0.0f;
         LOG_INF("%s: H2D stream enabled, VRAM expert buffer=%zu MiB\n", __func__, params.moe_cache_size/(1024*1024));
     }
     if (!cache_supported) {
@@ -1911,9 +1910,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (params.moe_cache_size == 0) {
             params.moe_cache_size = common_moe_h2d_stream_size();
         }
-        params.moe_cache_cpu_share = 0.0f;
         cparams.moe_cache_size = params.moe_cache_size;
-        cparams.moe_cache_cpu_share = 0.0f;
+        cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     }
     if (params.fit_params || params.moe_fit_host_compute || params.moe_pin_experts) {
         llama_model_set_memory_targets(model, params.fit_params_target, params.moe_fit_host_compute, params.moe_pin_experts);

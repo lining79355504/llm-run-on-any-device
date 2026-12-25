@@ -1287,6 +1287,46 @@ static void test_mtp_embd_width(testing & t) {
     });
 }
 
+static void test_moe_phase(testing & t) {
+    llama_vocab vocab;
+
+    t.test("explicit_prefill_phase", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 100);
+        const int32_t i0 = bb.add_tok(1, 0, 0, true);
+        const int32_t i1 = bb.add_tok(2, 1, 0, true);
+        t.assert_true(llama_batch_ext_set_moe_phase(&bb.b, LLAMA_MOE_PHASE_PREFILL, i0));
+        t.assert_true(llama_batch_ext_set_moe_phase(&bb.b, LLAMA_MOE_PHASE_PREFILL, i1));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const llama_ubatch ub = ba.split_simple(2);
+        t.assert_equal("prefill phase is preserved", LLAMA_MOE_PHASE_PREFILL, llama_ubatch_get_moe_phase(ub));
+    });
+
+    t.test("single_token_auto_is_decode", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 100);
+        bb.add_tok(1, 0, 0, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const llama_ubatch ub = ba.split_simple(1);
+        t.assert_equal("single token defaults to decode", LLAMA_MOE_PHASE_DECODE, llama_ubatch_get_moe_phase(ub));
+    });
+
+    t.test("mixed_phase_uses_decode_safe_path", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 100);
+        const int32_t i0 = bb.add_tok(1, 0, 0, true);
+        const int32_t i1 = bb.add_tok(2, 1, 0, true);
+        t.assert_true(llama_batch_ext_set_moe_phase(&bb.b, LLAMA_MOE_PHASE_PREFILL, i0));
+        t.assert_true(llama_batch_ext_set_moe_phase(&bb.b, LLAMA_MOE_PHASE_DECODE, i1));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const llama_ubatch ub = ba.split_simple(2);
+        t.assert_equal("mixed batch bypasses H2D", LLAMA_MOE_PHASE_DECODE, llama_ubatch_get_moe_phase(ub));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1311,6 +1351,7 @@ int main(int argc, char ** argv) {
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
+    t.test("moe_phase",      test_moe_phase);
 
     return t.summary();
 }

@@ -158,9 +158,9 @@ V10 日志有 `MM_ID` 的 GPU 节点数和 QSA 热行命中率，缺少每层选
 
 ### H2D 流式和小型显存专家池
 
-之前的 GPU 路径在 `MUL_MAT_ID` 前把选中的专家写入整层临时权重张量。它能利用锁页主存的 DMA，却仍可能为一层预留接近全部 256 个专家的显存工作区。新增 `LLAMA_MOE_H2D_STREAM=1` 后，Qwen4Exp 使用现有槽位缓存作为小型 VRAM bank。每层当前选中的 8 个路由专家从 CUDA Host 或注册锁页地址异步传到 bank，矩阵乘只读取 bank。不同层共享槽位，缺少的专家才上传，槽位按 LRU 回收。`LLAMA_MOE_H2D_BUFFER_MIB` 控制整个 bank，默认 256 MiB，范围 16 至 4096 MiB。CPU share 固定为 0，GPU 层的当前 8 个专家都走 H2D，`-ngl` 留在 CPU 的层仍由 CPU 计算。
+之前的 GPU 路径在 `MUL_MAT_ID` 前把选中的专家写入整层临时权重张量。它能利用锁页主存的 DMA，却仍可能为一层预留接近全部 256 个专家的显存工作区。新增 `LLAMA_MOE_H2D_STREAM=1` 后，Qwen4Exp 使用现有槽位缓存作为小型 VRAM bank。每层当前选中的 8 个路由专家从 CUDA Host 或注册锁页地址异步传到 bank，矩阵乘只读取 bank。不同层共享槽位，缺少的专家才上传，槽位按 LRU 回收。`LLAMA_MOE_H2D_BUFFER_MIB` 控制整个 bank，默认 256 MiB，范围 16 至 4096 MiB。CPU share 只对预填生效。设置 `--moe-cache-cpu-share` 后，缓存 in-graph 路径可让 CPU 处理一部分 miss，同时 GPU 上传和计算其余专家。大于 32 的微批通常走大批次复制路径，仍以 GPU H2D 为主。解码图绕过 cache，直接由 CPU 专家权重计算，并将路由 `MUL_MAT_ID` 节点固定在 CPU，避免全局 `op_offload` 再把主存权重隐式上传。混合 ubatch 也走 CPU 专家路径，`-ngl` 留在 CPU 的层仍由 CPU 计算。
 
-这条路径是 H2D staging，计算阶段读取本地显存，仍然需要经过 PCIe 传输。它不等同于 GPU Zero-Copy。日志中的 `MoE cache total: mode=h2d_stream` 记录槽位命中、未命中和上传字节。16 MiB 只适合验证，建议目标机先比较 128 和 256 MiB。实际收益取决于同一专家在微批中的复用、PCIe 链路和普通层剩余显存。本文没有 Windows 1050 Ti 的 H2D 实测结果。
+这条路径是 H2D staging，计算阶段读取本地显存，仍然需要经过 PCIe 传输。它不等同于 GPU Zero-Copy。日志中的 `MoE cache total: mode=h2d_stream` 记录预填阶段的槽位命中、未命中和上传字节，解码阶段不增加这些计数。16 MiB 只适合验证，建议目标机先比较 128 和 256 MiB。实际收益取决于同一专家在微批中的复用、PCIe 链路和普通层剩余显存。本文没有 Windows 1050 Ti 的 H2D 实测结果。
 
 ## 1M 的空间花在哪里
 

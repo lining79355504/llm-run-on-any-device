@@ -2811,7 +2811,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU (ignored for Qwen4Exp). with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        "GPU cache size in MiB for CPU MoE experts and the Qwen4Exp H2D prefill bank. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
@@ -2821,7 +2821,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (ignored for Qwen4Exp, default: %.2f)", (double) params.moe_cache_cpu_share),
+        string_format("share of MoE cache misses that the CPU computes from host experts instead of uploading them to the GPU once the cache is full, from 0 to 1. For Qwen4Exp H2D mode, this applies to prefill only (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {
             const float share = std::stof(value);
             if (share < 0.0f || share > 1.0f) {

@@ -13,6 +13,14 @@
 #include <algorithm>
 #include <sstream>
 
+llama_moe_phase llama_ubatch_get_moe_phase(const llama_ubatch & ubatch) {
+    const auto phase = (llama_moe_phase) ubatch.moe_phase;
+    if (phase != LLAMA_MOE_PHASE_AUTO) {
+        return phase;
+    }
+    return ubatch.n_tokens == 1 ? LLAMA_MOE_PHASE_DECODE : LLAMA_MOE_PHASE_PREFILL;
+}
+
 static void copy_embd_rows(const ggml_tensor * src, int64_t i_src, ggml_tensor * dst, int64_t i_dst, int64_t n) {
     GGML_ASSERT(src->ne[0] == dst->ne[0] && src->type == dst->type);
     const size_t size = n*src->nb[1];
@@ -184,6 +192,11 @@ bool llama_batch_allocr::init(
         for (int32_t i = 0; i < n_tok; ++i) {
             is_embd_vec[i] = batch_inp.tokens[i].has_embd ? 1 : 0;
         }
+    }
+
+    moe_phase.resize(n_tok);
+    for (int32_t i = 0; i < n_tok; ++i) {
+        moe_phase[i] = (int8_t) batch_inp.tokens[i].moe_phase;
     }
 
     //
@@ -446,6 +459,7 @@ bool llama_batch_allocr::init(
             /*.seq_id_unq   =*/ this->seq_id_unq.data(),
             /*.seq_idx      =*/ this->seq_idx.data(),
             /*.output       =*/ batch.logits,
+            /*.moe_phase    =*/ (int8_t) LLAMA_MOE_PHASE_AUTO,
             /*.type         =*/ is_embd_vec.empty() ? nullptr : is_embd_vec.data(),
             /*.span         =*/ span.empty() ? nullptr : span.data(),
             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
@@ -674,6 +688,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.seq_id_unq   =*/ udata->seq_id_unq.data(),
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
+        /*.moe_phase    =*/ (int8_t) LLAMA_MOE_PHASE_AUTO,
         /*.type         =*/ nullptr,
         /*.span         =*/ nullptr,
         /*.span_type    =*/ nullptr,
@@ -994,6 +1009,7 @@ void llama_batch_allocr::clear() {
     seq_id      .clear();
     seq_id_unq  .clear();
     output      .clear();
+    moe_phase   .clear();
     span        .clear();
     n_spans = 0;
     span_type   .clear();
@@ -1130,6 +1146,22 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
     }
 
+    bool has_prefill = false;
+    bool has_decode  = false;
+    bool has_skip    = false;
+    for (int32_t idx : idxs) {
+        llama_moe_phase phase = (llama_moe_phase) moe_phase[idx];
+        if (phase == LLAMA_MOE_PHASE_AUTO) {
+            phase = n_tokens == 1 ? LLAMA_MOE_PHASE_DECODE : LLAMA_MOE_PHASE_PREFILL;
+        }
+        has_prefill = has_prefill || phase == LLAMA_MOE_PHASE_PREFILL;
+        has_decode  = has_decode  || phase == LLAMA_MOE_PHASE_DECODE;
+        has_skip    = has_skip    || phase == LLAMA_MOE_PHASE_SKIP;
+    }
+    // Any ubatch with decode rows stays on the CPU so they never enter the H2D path.
+    const llama_moe_phase ubatch_phase = has_decode ? LLAMA_MOE_PHASE_DECODE :
+        has_prefill ? LLAMA_MOE_PHASE_PREFILL : has_skip ? LLAMA_MOE_PHASE_SKIP : LLAMA_MOE_PHASE_AUTO;
+
     llama_ubatch res {
         /*.b_equal_seqs =*/ equal_seqs,
         /*.n_tokens     =*/ n_tokens,
@@ -1148,6 +1180,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.seq_id_unq   =*/ udata->seq_id_unq.data(),
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
+        /*.moe_phase    =*/ (int8_t) ubatch_phase,
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
@@ -1171,6 +1204,7 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
         LLAMA_LOG_DEBUG("%s:   n_seq_tokens = %d\n", __func__, ubatch.n_seq_tokens);
         LLAMA_LOG_DEBUG("%s:   n_seqs       = %d\n", __func__, ubatch.n_seqs);
         LLAMA_LOG_DEBUG("%s:   n_seqs_unq   = %d\n", __func__, ubatch.n_seqs_unq);
+        LLAMA_LOG_DEBUG("%s:   moe_phase   = %d\n", __func__, (int) ubatch.moe_phase);
 
         std::stringstream ss_seq_id_unq;
         std::stringstream ss_seq_idx;

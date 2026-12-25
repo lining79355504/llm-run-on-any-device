@@ -239,7 +239,6 @@ llama_context::llama_context(
     const bool h2d_stream = llama_model_supports_moe_h2d_stream(&model);
     if (h2d_stream && params.moe_cache_size == 0) {
         params.moe_cache_size = llama_moe_h2d_stream_size();
-        params.moe_cache_cpu_share = 0.0f;
     }
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
@@ -461,9 +460,6 @@ llama_context::llama_context(
     const bool cache_supported = llama_model_supports_moe_cache(&model) || h2d_stream;
     cparams.moe_cache_size      = cache_supported ? params.moe_cache_size : 0;
     cparams.moe_cache_cpu_share = cache_supported ? params.moe_cache_cpu_share : 0.0f;
-    if (h2d_stream) {
-        cparams.moe_cache_cpu_share = 0.0f;
-    }
     if (!cache_supported && !model.no_alloc() && (params.moe_cache_size || params.moe_cache_cpu_share)) {
         LLAMA_LOG_WARN("Qwen4Exp uses routed experts directly. Ignoring --moe-cache-mib and --moe-cache-cpu-share.\n");
     }
@@ -3699,6 +3695,8 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    const bool h2d_stream = llama_model_supports_moe_h2d_stream(&model);
+    const bool use_moe_cache = !h2d_stream || llama_ubatch_get_moe_phase(ubatch) == LLAMA_MOE_PHASE_PREFILL;
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -3710,7 +3708,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ use_moe_cache ? moe_cache.get() : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3880,6 +3878,15 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        // Keep routed expert matmuls on the host for decode and mixed batches.
+        const bool cpu_moe_decode = llama_model_supports_moe_h2d_stream(&model) &&
+                llama_ubatch_get_moe_phase(ubatch) != LLAMA_MOE_PHASE_PREFILL &&
+                backend_cpu != nullptr && cur->op == GGML_OP_MUL_MAT_ID &&
+                name != nullptr && std::strncmp(name, "ffn_moe_", 8) == 0;
+        if (cpu_moe_decode && ggml_backend_supports_op(backend_cpu, cur)) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend_cpu);
         }
 
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends

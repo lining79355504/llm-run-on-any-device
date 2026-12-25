@@ -156,7 +156,7 @@ cmake "-DMODEL=$model" "-DLORA=$lora" -DPROFILES=tier_v12_40k `
 
 ### H2D 流式专家缓冲
 
-要让 GPU 计算锁页主存中的路由专家，将上面的 `LLAMA_MOE_H2D_STREAM` 改为 `1`。它启用一个受 `LLAMA_MOE_H2D_BUFFER_MIB` 限制的 VRAM 槽位池。每层当前微批选中的 8 个专家从 CUDA Host 或已注册的锁页主存异步上传到槽位，再由 GPU 的 `MUL_MAT_ID` 计算。槽位在 GPU 层之间共享并按 LRU 回收，未命中时才产生新的 H2D 传输。计算阶段读取显存槽位，不直接从 Pin Memory 做 Zero-Copy 访问。
+要让 GPU 在预填阶段计算锁页主存中的路由专家，将上面的 `LLAMA_MOE_H2D_STREAM` 改为 `1`。它启用一个受 `LLAMA_MOE_H2D_BUFFER_MIB` 限制的 VRAM 槽位池。每层当前微批选中的 8 个专家从 CUDA Host 或已注册的锁页主存异步上传到槽位，再由 GPU 的 `MUL_MAT_ID` 计算。槽位在 GPU 层之间共享并按 LRU 回收，未命中时才产生新的 H2D 传输。计算阶段读取显存槽位，不直接从 Pin Memory 做 Zero-Copy 访问。解码图绕过该槽位池，并把路由专家的 `MUL_MAT_ID` 节点固定到 CPU，即使全局 `op_offload` 开启也不会隐式上传专家。混合预填和解码的 ubatch 为保证解码不进 H2D 路径，整体使用 CPU 专家路径。
 
 ```powershell
 $env:LLAMA_MOE_H2D_STREAM = '1'
@@ -171,9 +171,9 @@ $env:LLAMA_MOE_STATS_FULL = '0'
   --log-file .\omen-h2d.log --log-colors off
 ```
 
-`256` MiB 是整个 GPU 槽位池的上限，不是每层单独分配 256 MiB。当前模型每个专家约 1.73 MiB，16 MiB 已接近只容纳一层的 8 个专家，建议从 128 或 256 MiB 开始。显存仍需为普通层、KV、QSA 和工作区保留余量。设为 0 或小于 16 会拒绝配置。`--moe-cache-cpu-share` 在此模式下固定为 0，因此当前 GPU 层选中的 8 个专家都会尝试上传计算，CPU 只承担没有 GPU 放置的层。
+`256` MiB 是整个 GPU 槽位池的上限，不是每层单独分配 256 MiB。当前模型每个专家约 1.73 MiB，16 MiB 已接近只容纳一层的 8 个专家，建议从 128 或 256 MiB 开始。显存仍需为普通层、KV、QSA 和工作区保留余量。设为 0 或小于 16 会拒绝配置。`--moe-cache-cpu-share` 可设为 0 到 1。大于 0 时，预填阶段缓存已满后的部分 miss 由 CPU 读取主存专家计算，GPU 同时上传并计算其余专家。该分流需要 CPU 线程余量，缓存查找能力和微批大小也会影响实际是否启用。要验证同层并行，可临时把 `-ub` 调到 8 或更小，并观察日志中的 `cpu_misses`。常用的 512 token 微批仍以 GPU H2D 为主。
 
-日志中会出现 `MoE H2D stream: enabled buffer=...` 和 `MoE cache total: mode=h2d_stream`。后者的 `hits` 是槽位命中，`misses` 是需要从锁页主存上传的专家选择，`uploaded_bytes` 是实际传输量。对照测试只改变开关并重启服务，检查 `QSA sample` 的 `MM_ID`、`MoE cache total` 和预填、解码耗时。该模式仍受 `-ngl` 和显存拟合影响，GPU 未放置的层不会上传到 GPU。
+日志中会出现 `MoE H2D stream: enabled buffer=...` 和预填阶段的 `MoE cache total: mode=h2d_stream`。后者的 `hits` 是槽位命中，`misses` 是需要从锁页主存上传的专家选择，`uploaded_bytes` 是实际传输量。解码阶段绕过 cache，因此不会新增 H2D 槽位命中和上传计数。对照测试只改变开关并重启服务，检查 `QSA sample` 的 `MM_ID`、`MoE cache total` 和预填、解码耗时。该模式仍受 `-ngl` 和显存拟合影响，GPU 未放置的层不会上传到 GPU。
 
 ### V12 先看放置和显存，再测速度
 
@@ -323,7 +323,7 @@ $env:LLAMA_QSA_PROFILE_EVERY = '64'
 
 `LLAMA_GPU_PINNED_MIB` 是额度上限。可下沉的 KV 页仍可回收，`LLAMA_KV_PINNED_MIB` 单独控制 L2 和上传暂存。计算工作区、CUDA 驱动内部缓冲区与 LoRA 不计入该额度。锁页不会使 CPU 算子自动改为 GPU 算子，实际传输仍受 PCIe 限制。设置后重启服务。
 
-**取消路由专家副本**　Qwen4Exp 不创建热门专家缓存、不为它预热或借用计算区，旧参数 `--moe-cache-mib` 和 `--moe-cache-cpu-share` 会被忽略。`LLAMA_MOE_CACHE_LORA_SPLIT` 已移除。正常推理仍可能临时传输张量。CPU 计算量和传输模式可能变化，请分别测预填和解码。
+**取消路由专家副本**　关闭 H2D 时，Qwen4Exp 不创建热门专家副本、不为它预热或借用计算区。启用 H2D 后，预填使用小型 VRAM 槽位池，并支持 `--moe-cache-cpu-share` 分流部分 miss 到 CPU。`LLAMA_MOE_CACHE_LORA_SPLIT` 已移除。正常推理仍可能临时传输张量。CPU 计算量和传输模式可能变化，请分别测预填和解码。
 
 | 池 | 启动阶段 | 运行阶段 |
 | --- | --- | --- |

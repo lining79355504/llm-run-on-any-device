@@ -28,7 +28,7 @@ After the request finishes, run `python .\omen4\moe_stats.py .\omen-v13.log` wit
 
 For `compare.cmake` and `check.cmake`, add `-DMOE_STATS_EVERY=4096 -DMOE_STATS_TOP=16 -DMOE_STATS_FULL=ON` before `-P`. Script settings override the environment. Use synthetic input to check collection and real text to choose candidates. Capturing compact IDs adds graph nodes, readbacks, possible synchronization between microbatches and log traffic. Restore `LLAMA_MOE_STATS_EVERY=0` and restart before measuring throughput. Placement and the no-replica policy stay in effect.
 
-Set `LLAMA_MOE_H2D_STREAM=1` to calculate routed experts on the GPU from a small streamed VRAM bank. Each layer's selected experts are copied from CUDA Host or registered pinned memory with asynchronous host-to-device transfers. The `MUL_MAT_ID` operation reads the bank in VRAM. The bank is shared across GPU layers and uses LRU slots. A miss uploads the selected expert before its matmul. This mode is H2D staging and does not make the kernel read pinned memory with Zero-Copy. `LLAMA_MOE_H2D_BUFFER_MIB` limits the whole bank. Use 128 or 256 MiB first. A 16 MiB bank is close to the minimum for eight experts in one layer of this model. CPU share is forced to zero, so selected experts in GPU-resident layers are sent to the GPU. Layers left on the CPU by `-ngl` remain on the CPU.
+Set `LLAMA_MOE_H2D_STREAM=1` to calculate routed experts on the GPU during prefill from a small streamed VRAM bank. Each layer's selected experts are copied from CUDA Host or registered pinned memory with asynchronous host-to-device transfers. The `MUL_MAT_ID` operation reads the bank in VRAM. The bank is shared across GPU layers and uses LRU slots. A miss uploads the selected expert before its matmul. This mode is H2D staging and does not make the kernel read pinned memory with Zero-Copy. `LLAMA_MOE_H2D_BUFFER_MIB` limits the whole bank. Use 128 or 256 MiB first. A 16 MiB bank is close to the minimum for eight experts in one layer of this model. Set `--moe-cache-cpu-share` above zero to compute a share of cache misses on the CPU while the GPU fills and computes the remaining slots during prefill. Decode graphs bypass the cache and pin routed `MUL_MAT_ID` nodes to the CPU, so `op_offload` cannot turn them into implicit H2D work. A mixed prefill/decode ubatch uses the CPU path so decode rows never enter the H2D path. Layers left on the CPU by `-ngl` remain on the CPU.
 
 ```powershell
 $env:LLAMA_MOE_H2D_STREAM = '1'
@@ -43,7 +43,7 @@ $env:LLAMA_MOE_STATS_FULL = '0'
   --log-file .\omen-h2d.log --log-colors off
 ```
 
-The log reports `MoE H2D stream: enabled buffer=...` and `MoE cache total: mode=h2d_stream`. `hits` are bank hits, `misses` are selected experts uploaded from host memory, and `uploaded_bytes` is the H2D volume. Compare equal restarts with the switch off and on. Check `QSA sample` `MM_ID`, the cache counters and prompt/decode timing. The available VRAM still has to cover normal layers, KV, QSA and workspace.
+The log reports `MoE H2D stream: enabled buffer=...` and `MoE cache total: mode=h2d_stream` for prefill lookups. `hits` are bank hits, `misses` are selected experts uploaded from host memory, and `uploaded_bytes` is the H2D volume. Decode cache counters stay unchanged because decode bypasses the cache. Compare equal restarts with the switch off and on. Check `QSA sample` `MM_ID`, the cache counters and prompt/decode timing. The available VRAM still has to cover normal layers, KV, QSA and workspace.
 
 Run `python -B omen4/test_moe_stats.py -v` for the analysis tests. Set `BIN_DIR` to a directory containing `llama-bench` and `test-llama-archs` to include the small CPU integration test.
 
@@ -92,7 +92,7 @@ The [CPU device simulation](qsa-v11.csv) used an Apple M4, synthetic Qwen4Exp we
 
 Use the current master branch for V13. The patch files and older archives cover earlier builds. Rebuild the programs and shared libraries together. See the [Windows build commands and PowerShell configuration](README.zh-CN.md).
 
-Qwen4Exp uses the original routed expert weights. It creates no hot expert replicas, performs no cache warmup and borrows no compute buffers for expert storage. Legacy cache size and CPU share arguments are ignored. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
+Qwen4Exp uses the original routed expert weights. H2D mode uses a small VRAM bank for prefill and honors `--moe-cache-cpu-share` for the CPU share of eligible misses. Decode bypasses the bank and pins routed expert matmuls to the CPU. LoRA remains active. Normal scheduling can still transfer tensors. CPU work and throughput may change.
 
 Keep `-ngl 99 -ot ".ffn_.*_exps.=CPU" --moe-cache-fit -fit on`. On one CUDA GPU the fitter can lower the layer count to fit the model, context, workspace and reserve. Check `stage=placement` for the reduced layer count. Use `-fit off` to keep a fixed request.
 
